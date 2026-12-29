@@ -240,7 +240,7 @@ pub fn icon(id: &str, px: i32) -> Option<Pixels> {
             return Some(image::trim(p));
         }
         let f: IShellItemImageFactory = it.cast().ok()?;
-        let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
+        let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).or_else(|_| f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_RESIZETOFIT)).ok()?;
         let p = image::from_hbitmap(b);
         let _ = DeleteObject(b.into());
         p.map(image::trim)
@@ -259,9 +259,14 @@ fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
         x.GetIconLocation(GIL_FORSHELL, &mut path, &mut index, &mut flags).ok()?;
         let mut h = HICON::default();
         if flags & GIL_NOTFILENAME == 0 {
-            SHDefExtractIconW(PCWSTR(path.as_ptr()), index, 0, Some(&mut h), None, px as u32).ok().ok()?;
+            if SHDefExtractIconW(PCWSTR(path.as_ptr()), index, 0, Some(&mut h), None, px as u32) != S_OK {
+                return None;
+            }
         } else {
             x.Extract(PCWSTR(path.as_ptr()), index as u32, Some(&mut h), None, px as u32).ok()?;
+        }
+        if h.is_invalid() {
+            return None;
         }
         let p = image::from_hicon(h);
         let _ = DestroyIcon(h);

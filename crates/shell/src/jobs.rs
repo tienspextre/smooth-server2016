@@ -10,7 +10,7 @@ use smooth_core::stash::{is_shot, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use smooth_platform::util::{data_dir, hwnd, thread, to_local};
+use smooth_platform::util::{data_dir, hwnd, sta_thread, thread, to_local};
 use smooth_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -110,7 +110,7 @@ impl Loader {
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..4 {
             let (rx, link) = (rx.clone(), link.clone());
-            thread("pictures", move || loop {
+            sta_thread("pictures", move || loop {
                 let Ok((key, window)) = rx.lock().unwrap().recv() else { return };
                 let p = crate::icons::load(&key, window);
                 link.send(Msg::Icon(key, p));

@@ -49,23 +49,49 @@ pub struct Shared {
     widths: RefCell<Widths>,
     /// Texts that did not fit where they were drawn, once somebody asked for them.
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
+    fluent_icons: bool,
 }
 
 /// The size of a line of text, by its text, size and weight.
 type Widths = HashMap<(String, u32, u16), (f32, f32)>;
 
-fn default_family(dwrite: &IDWriteFactory) -> (HSTRING, HSTRING) {
+fn has_family_in(dwrite: &IDWriteFactory, name: &str) -> bool {
     unsafe {
         let mut c = None;
         let (mut i, mut ok) = (0, BOOL(0));
-        let has_var = dwrite.GetSystemFontCollection(&mut c, false).is_ok()
-            && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(w!("Segoe UI Variable Text"), &mut i, &mut ok).is_ok())
-            && ok.as_bool();
-        if has_var {
-            ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())
-        } else {
-            ("Segoe UI".into(), "Segoe UI".into())
-        }
+        dwrite.GetSystemFontCollection(&mut c, false).is_ok()
+            && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok())
+            && ok.as_bool()
+    }
+}
+
+fn default_family(dwrite: &IDWriteFactory) -> (HSTRING, HSTRING) {
+    if has_family_in(dwrite, "Segoe UI Variable Text") {
+        ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())
+    } else {
+        ("Segoe UI".into(), "Segoe UI".into())
+    }
+}
+
+/// Maps Segoe Fluent Icons code points missing from Server 2016's Segoe MDL2 Assets (v1.55)
+/// to verified MDL2 equivalents.
+fn mdl2_fallback(glyph: char) -> char {
+    match glyph {
+        '\u{F384}' => '\u{EB55}', // OFFLINE -> EthernetError
+        '\u{F3B1}' => '\u{E89B}', // SIGN_OUT -> LeaveChat
+        '\u{F5B0}' => '\u{E768}', // PLAY -> Play
+        '\u{F8AE}' => '\u{E769}', // PAUSE -> Pause
+        '\u{F8AD}' => '\u{E893}', // NEXT -> Next
+        '\u{F8AC}' => '\u{E892}', // PREV -> Previous
+        '\u{F08C}' => '\u{E708}', // NIGHT -> QuietHours
+        '\u{EEA0}' => '\u{E7F1}', // MEMORY -> SDCard
+        '\u{EA18}' => '\u{E83D}', // SHIELD -> DefenderApp
+        '\u{ED1A}' => '\u{E921}', // HIDE -> ChromeMinimize
+        '\u{F272}' => '\u{E81D}', // FOCUS -> Location (target)
+        '\u{E9D5}' => '\u{E762}', // TODO -> MultiSelect
+        '\u{F0E3}' => '\u{E77F}', // STASH -> Paste (clipboard)
+        '\u{EF3C}' => '\u{E790}', // PICKER -> Color
+        other => other,
     }
 }
 
@@ -77,11 +103,13 @@ impl Shared {
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
             let family = default_family(&dwrite);
+            let fluent_icons = has_family_in(&dwrite, ICONS);
             Ok(Self {
                 dwrite,
                 tabular,
                 widths: Default::default(),
                 cut: Default::default(),
+                fluent_icons,
                 formats: Default::default(),
                 family: RefCell::new(family),
                 locale: Default::default(),
@@ -109,11 +137,7 @@ impl Shared {
         }
     }
     pub fn has_family(&self, name: &str) -> bool {
-        unsafe {
-            let mut c = None;
-            let (mut i, mut ok) = (0, BOOL(0));
-            self.dwrite.GetSystemFontCollection(&mut c, false).is_ok() && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok()) && ok.as_bool()
-        }
+        has_family_in(&self.dwrite, name)
     }
     fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool) -> Result<IDWriteTextFormat> {
         let key = ((size * 100.0) as u32, weight, align, wrap, icon);
@@ -123,7 +147,7 @@ impl Shared {
         unsafe {
             let fam = self.family.borrow();
             let name = if icon {
-                HSTRING::from(if self.has_family(ICONS) { ICONS } else { ICONS_FALLBACK })
+                HSTRING::from(if self.fluent_icons { ICONS } else { ICONS_FALLBACK })
             } else if size >= 18.0 {
                 fam.1.clone()
             } else {
@@ -405,6 +429,7 @@ impl<'a> Painter<'a> {
         if !self.sees(a) {
             return;
         }
+        let glyph = if self.gfx.shared.fluent_icons { glyph } else { mdl2_fallback(glyph) };
         let Some(b) = self.brush(col) else { return };
         unsafe {
             let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
@@ -523,6 +548,24 @@ impl Drop for Painter<'_> {
     fn drop(&mut self) {
         while !self.clips.is_empty() {
             self.unclip();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mdl2_fallback;
+
+    #[test]
+    fn mdl2_fallback_maps_missing_fluent_glyphs() {
+        let missing = ['\u{F384}', '\u{F3B1}', '\u{F5B0}', '\u{F8AE}', '\u{F8AD}', '\u{F8AC}', '\u{F08C}', '\u{EEA0}', '\u{EA18}', '\u{ED1A}', '\u{F272}', '\u{E9D5}', '\u{F0E3}', '\u{EF3C}'];
+        for g in missing {
+            let mapped = mdl2_fallback(g);
+            assert_ne!(mapped, g, "expected fallback for U+{:04X}", g as u32);
+            assert!(('\u{E000}'..='\u{F8FF}').contains(&mapped), "unexpected fallback U+{:04X}", mapped as u32);
+        }
+        for existing in ['\u{E713}', '\u{E950}', '\u{EDA2}'] {
+            assert_eq!(mdl2_fallback(existing), existing);
         }
     }
 }
