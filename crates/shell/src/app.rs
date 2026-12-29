@@ -442,7 +442,8 @@ impl App {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
-        self.timers.iter().map(|t| t.1).chain(next).min()
+        let anim = self.gfx.tick(now);
+        self.timers.iter().map(|t| t.1).chain(next).chain(anim).min()
     }
 
     fn refresh(&mut self, dirty: u32) {
@@ -2248,9 +2249,6 @@ fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: 
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    // Animations need it for as long as the thread runs.
-    let _queue =
-        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
     App::new(run)?.main_loop();

@@ -17,9 +17,11 @@ use smooth_platform::util::{hwnd, id as handle};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::*;
@@ -156,15 +158,30 @@ pub fn publish(a: &App) {
         CHOSEN.set(chosen);
     }
 }
+type FarProc = unsafe extern "system" fn() -> isize;
+type RaiseNotificationFn = unsafe extern "system" fn(*mut std::ffi::c_void, NotificationKind, NotificationProcessing, *mut std::ffi::c_void, *mut std::ffi::c_void) -> HRESULT;
+
+fn raise_notification_fn() -> Option<RaiseNotificationFn> {
+    static FN: OnceLock<Option<RaiseNotificationFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = LoadLibraryExW(w!("uiautomationcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let p = GetProcAddress(h, s!("UiaRaiseNotificationEvent"))?;
+        Some(std::mem::transmute::<FarProc, RaiseNotificationFn>(p))
+    })
+}
+
 /// Say something that has no place of its own, such as a notification.
 pub fn announce(a: &App, text: &str) {
     if text.is_empty() || !listening() {
         return;
     }
+    let Some(raise) = raise_notification_fn() else { return };
     if let Some(s) = a.screens.iter().find(|s| s.m.id == a.st.monitor) {
         let root: IRawElementProviderSimple = Root { win: s.input }.into();
+        let display = BSTR::from(text);
+        let activity = BSTR::from("smooth");
         unsafe {
-            let _ = UiaRaiseNotificationEvent(&root, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("smooth"));
+            let _ = raise(root.as_raw(), NotificationKind_Other, NotificationProcessing_ImportantMostRecent, std::mem::transmute_copy(&display), std::mem::transmute_copy(&activity));
         }
     }
 }

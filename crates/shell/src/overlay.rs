@@ -8,7 +8,7 @@ use crate::views;
 use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
-use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
+use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Target, Thumbs, Visual};
 use smooth_core::config::{Edge, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
@@ -18,9 +18,6 @@ use smooth_platform::wins::Landing;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::*;
 
 /// Something open on a screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,10 +133,10 @@ pub struct Overlay {
     pub input: isize,
     pub input_bounds: (i32, i32, i32, i32),
     gfx: Rc<Gfx>,
-    _target: DesktopWindowTarget,
+    _target: Target,
     /// The islands, and what opens above them.
-    bars: ContainerVisual,
-    panels: ContainerVisual,
+    bars: Visual,
+    panels: Visual,
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
@@ -161,9 +158,9 @@ pub struct Overlay {
     target: Option<[Frame; 2]>,
     leaving: Vec<(Surface, Option<Carrier>)>,
     /// Drag previews fading out after a drop, and when to remove them.
-    fading_drags: Vec<(ContainerVisual, Instant)>,
+    fading_drags: Vec<(Visual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
-    shot_flight: Option<ContainerVisual>,
+    shot_flight: Option<Visual>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
     region: Vec<(i32, i32, i32, i32, i32)>,
@@ -187,17 +184,15 @@ impl Overlay {
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
-        let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
-        let root = c.CreateContainerVisual()?;
-        target.SetRoot(&root)?;
-        let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let target = gfx.target(show)?;
+        let root = target.root();
+        let (bars, panels) = (gfx.visual()?, gfx.visual()?);
         let glow = st.pal.accent;
         let touch = Touch::new(gfx, (620.0 * scale, 150.0 * scale), glow.alpha(0.55))?;
-        root.Children()?.InsertAtTop(&touch.visual)?;
-        root.Children()?.InsertAtTop(&bars)?;
-        root.Children()?.InsertAtTop(&panels)?;
+        root.insert_top(&touch.visual)?;
+        root.insert_top(&bars)?;
+        root.insert_top(&panels)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -265,9 +260,12 @@ impl Overlay {
                 let l = self.gfx.layer()?;
                 l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
                 l.stretch()?;
-                let brush = l.brush().cast()?;
+                let backdrop = match l.surface() {
+                    Some((surf, bw, bh)) => Backdrop::Wallpaper(surf, bw, bh),
+                    None => Backdrop::Solid,
+                };
                 self.wall = Some(l);
-                Backdrop::Wallpaper(brush)
+                backdrop
             }
             None => Backdrop::Live,
         };
@@ -369,8 +367,8 @@ impl Overlay {
                         s.glass.lift(0.0, motion.feedback())?;
                         // Panels lie above the other islands.
                         if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
-                            self.bars.Children()?.Remove(&c.visual)?;
-                            self.bars.Children()?.InsertAtTop(&c.visual)?;
+                            self.bars.remove(&c.visual)?;
+                            self.bars.insert_top(&c.visual)?;
                         }
                     }
                     if *i == Island::Apps {
@@ -381,7 +379,7 @@ impl Overlay {
                 None => {
                     let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
                     let c = Carrier::new(&self.gfx, &s.glass)?;
-                    self.bars.Children()?.InsertAtTop(&c.visual)?;
+                    self.bars.insert_top(&c.visual)?;
                     if first || !self.side.shows(*i) {
                         c.stow()?;
                         s.glass.show()?;
@@ -431,7 +429,7 @@ impl Overlay {
                 (None, Some(p)) => {
                     let r = rect_of(&p);
                     let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
-                    self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                    self.panels.insert_top(&s.glass.root)?;
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
@@ -481,7 +479,7 @@ impl Overlay {
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
                 let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
-                self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                self.panels.insert_top(&s.glass.root)?;
                 s.glass.show()?;
                 self.cargo = Some(s);
             }
@@ -509,7 +507,7 @@ impl Overlay {
                     let accent = st.pal.accent;
                     let f = [Frame::new(&self.gfx, size, (2.0 * k).round(), accent)?, Frame::new(&self.gfx, size, 0.0, accent.alpha(0.12))?];
                     for f in &f {
-                        self.panels.Children()?.InsertAtBottom(&f.visual)?;
+                        self.panels.insert_bottom(&f.visual)?;
                     }
                     self.target = Some(f);
                 }
@@ -819,7 +817,7 @@ impl Overlay {
             let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
             // By its lower part, so that the place it goes to can be seen.
             let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.86), k, motion.follow())?;
-            self.panels.Children()?.InsertAtTop(&v.root)?;
+            self.panels.insert_top(&v.root)?;
             self.held = Some(v);
             // Over windows that stay on top as well.
             self.raise();
@@ -839,7 +837,7 @@ impl Overlay {
     }
     pub fn end_flight(&mut self) -> bool {
         let Some(v) = self.shot_flight.take() else { return false };
-        let _ = self.panels.Children().and_then(|c| c.Remove(&v));
+        let _ = self.panels.remove(&v);
         true
     }
     /// The picture of a screenshot flies from the pointer into the pill. Says when it is there; `None`
@@ -859,7 +857,7 @@ impl Overlay {
         let on = |at: i32, size: f32, all: i32| (at as f32 - size / 2.0).clamp(12.0 * k, (all as f32 - size - 12.0 * k).max(12.0 * k));
         let from = rect(on(at.0 - self.m.x, w, self.m.w), on(at.1 - self.m.y, h, self.m.h), w, h);
         let v = smooth_compose::play::fly(&self.gfx, b, k, from, to, views::bar::SHOT_ROUND * k, f.fresh, time).ok()?;
-        self.panels.Children().and_then(|c| c.InsertAtTop(&v)).ok()?;
+        self.panels.insert_top(&v).ok()?;
         self.shot_flight = Some(v);
         Some(time)
     }
@@ -892,8 +890,8 @@ impl Overlay {
             let keep = s.glass.leaving();
             if !keep {
                 let _ = match c {
-                    Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
-                    None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
+                    Some(c) => self.bars.remove(&c.visual),
+                    None => self.panels.remove(&s.glass.root),
                 };
             }
             keep
@@ -908,7 +906,7 @@ impl Overlay {
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
-                let _ = panels.Children().and_then(|c| c.Remove(v));
+                let _ = panels.remove(v);
             }
             now < *t
         });

@@ -1,0 +1,92 @@
+name: build-server2016
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p smooth-shell
+      - run: target\release\smooth.exe --version
+      - name: Verify PE imports exclude Server 2016 blockers
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("target/release/smooth.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $numSec = [BitConverter]::ToUInt16($bytes, $pe + 6)
+          $optSz = [BitConverter]::ToUInt16($bytes, $pe + 20)
+          $opt = $pe + 24
+          $is64 = ([BitConverter]::ToUInt16($bytes, $opt) -eq 0x20b)
+          $dd = if ($is64) { $opt + 112 } else { $opt + 96 }
+          $impRva = [BitConverter]::ToInt32($bytes, $dd + 8)
+          $secOff = $opt + $optSz
+          $secs = @()
+          for ($i = 0; $i -lt $numSec; $i++) {
+            $s = $secOff + $i * 40
+            $secs += [PSCustomObject]@{
+              VA = [BitConverter]::ToUInt32($bytes, $s + 12)
+              VS = [BitConverter]::ToUInt32($bytes, $s + 8)
+              RawPtr = [BitConverter]::ToUInt32($bytes, $s + 20)
+              RawSize = [BitConverter]::ToUInt32($bytes, $s + 16)
+            }
+          }
+          function RvaToOffset($rva) {
+            foreach ($sec in $secs) {
+              $sz = [Math]::Max($sec.VS, $sec.RawSize)
+              if ($rva -ge $sec.VA -and $rva -lt ($sec.VA + $sz)) { return $rva - $sec.VA + $sec.RawPtr }
+            }
+            return -1
+          }
+          function ReadCStr($off) {
+            $end = $off
+            while ($end -lt $bytes.Length -and $bytes[$end] -ne 0) { $end++ }
+            return [System.Text.Encoding]::ASCII.GetString($bytes, $off, $end - $off)
+          }
+          $forbiddenDlls = @("wlanapi.dll", "coremessaging.dll")
+          $forbiddenFns = @("CreateDispatcherQueueController", "UiaRaiseNotificationEvent")
+          $found = @()
+          $off = RvaToOffset $impRva
+          while ($off -ge 0) {
+            $oft = [BitConverter]::ToUInt32($bytes, $off)
+            $nameRva = [BitConverter]::ToUInt32($bytes, $off + 12)
+            $ft = [BitConverter]::ToUInt32($bytes, $off + 16)
+            if ($nameRva -eq 0) { break }
+            $dll = ReadCStr (RvaToOffset $nameRva)
+            Write-Host "IMPORT DLL: $dll"
+            if ($forbiddenDlls -contains $dll.ToLowerInvariant()) { $found += "DLL:$dll" }
+            $tOff = RvaToOffset $(if ($oft -ne 0) { $oft } else { $ft })
+            while ($true) {
+              if ($is64) {
+                $val = [BitConverter]::ToUInt64($bytes, $tOff)
+                $tOff += 8
+                $isOrd = ($val -band ([uint64]1 -shl 63)) -ne 0
+              } else {
+                $val = [uint64][BitConverter]::ToUInt32($bytes, $tOff)
+                $tOff += 4
+                $isOrd = ($val -band ([uint64]1 -shl 31)) -ne 0
+              }
+              if ($val -eq 0) { break }
+              if (-not $isOrd) {
+                $fn = ReadCStr ((RvaToOffset ([int]($val -band 0x7FFFFFFF))) + 2)
+                if ($forbiddenFns -contains $fn) { $found += "FN:$dll!$fn" }
+              }
+            }
+            $off += 20
+          }
+          if ($found.Count -gt 0) {
+            Write-Error ("Forbidden Server 2016 imports found: " + ($found -join ", "))
+            exit 1
+          }
+          Write-Host "OK: No forbidden Server 2016 imports found."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smooth-server2016-x64
+          path: target/release/smooth.exe

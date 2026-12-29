@@ -54,6 +54,21 @@ pub struct Shared {
 /// The size of a line of text, by its text, size and weight.
 type Widths = HashMap<(String, u32, u16), (f32, f32)>;
 
+fn default_family(dwrite: &IDWriteFactory) -> (HSTRING, HSTRING) {
+    unsafe {
+        let mut c = None;
+        let (mut i, mut ok) = (0, BOOL(0));
+        let has_var = dwrite.GetSystemFontCollection(&mut c, false).is_ok()
+            && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(w!("Segoe UI Variable Text"), &mut i, &mut ok).is_ok())
+            && ok.as_bool();
+        if has_var {
+            ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())
+        } else {
+            ("Segoe UI".into(), "Segoe UI".into())
+        }
+    }
+}
+
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
         unsafe {
@@ -61,13 +76,14 @@ impl Shared {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
+            let family = default_family(&dwrite);
             Ok(Self {
                 dwrite,
                 tabular,
                 widths: Default::default(),
                 cut: Default::default(),
                 formats: Default::default(),
-                family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                family: RefCell::new(family),
                 locale: Default::default(),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
             })
@@ -76,7 +92,7 @@ impl Shared {
     /// Empty name: the system's own typeface.
     pub fn set_family(&self, name: &str) {
         let sys = name.is_empty() || !self.has_family(name);
-        *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
+        *self.family.borrow_mut() = if sys { default_family(&self.dwrite) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
     }
@@ -260,6 +276,13 @@ impl<'a> Painter<'a> {
         let a = a.inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+        }
+    }
+    pub fn stroke_gradient(&self, a: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
+        let a = a.inset(width / 2.0, width / 2.0);
+        let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        if let Some(b) = self.gradient(stops, (a.x, a.y), (a.x, a.bottom())) {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
         }
     }
