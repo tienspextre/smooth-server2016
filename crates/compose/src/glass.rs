@@ -3,6 +3,7 @@
 //! The shape is five spring-animated numbers driven on the CPU and applied to DirectComposition
 //! visuals together each frame, so no part can lag behind another.
 use crate::gfx::{Gfx, Layer};
+use crate::painter::Bitmap;
 use crate::visual::{Ease, Prop, Visual, WeakVisual, FRAME};
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::{Color, Palette};
@@ -28,21 +29,18 @@ pub enum Backdrop {
 
 pub struct GlassStyle {
     pub backdrop: Backdrop,
-    shadow: IDCompositionSurface,
-    shadow_size: f32,
+    shadow: Rc<Bitmap>,
+    shadow_inset: f32,
     pub shadow_reach: f32,
 }
 
 impl GlassStyle {
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+    pub fn new(_gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
         let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
         let px = shadow_pixels(n, reach, corner, strength);
-        let layer = gfx.layer()?;
-        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
-        let (shadow, shadow_size, _) = layer.surface().expect("shadow surface just painted");
-        Ok(GlassStyle { backdrop, shadow, shadow_size, shadow_reach: reach })
+        Ok(GlassStyle { backdrop, shadow: Bitmap::new(n, n, px), shadow_inset: inset, shadow_reach: reach })
     }
 }
 
@@ -78,7 +76,10 @@ struct GlassInner {
     body: Visual,
     backdrop: Visual,
     tint: Layer,
-    shadow: Visual,
+    shadow: Layer,
+    shadow_bmp: Option<Rc<Bitmap>>,
+    shadow_inset: f32,
+    shadow_key: (i32, i32),
     rim: Layer,
     rim_key: (i32, i32, i32),
     rim_colors: (Color, Color),
@@ -129,8 +130,23 @@ impl GlassInner {
         self.tint.visual.set_size(w.max(0.0), h.max(0.0));
 
         let sr = self.shadow_reach;
-        self.shadow.set_offset(x - sr, y - sr + (sr * 0.18).round());
-        self.shadow.set_size((w + sr * 2.0).max(0.0), (h + sr * 2.0).max(0.0));
+        self.shadow.visual.set_offset(x - sr, y - sr + (sr * 0.18).round());
+        if w >= 1.0 && h >= 1.0 {
+            if let Some(bmp) = self.shadow_bmp.clone() {
+                self.shadow.visual.set_visible(true);
+                let sw = (w + sr * 2.0).round().max(1.0);
+                let sh = (h + sr * 2.0).round().max(1.0);
+                let skey = (sw as i32, sh as i32);
+                if skey != self.shadow_key {
+                    let inset = self.shadow_inset;
+                    if self.shadow.paint(sw, sh, 1.0, |p| p.nine_slice(&bmp, inset, sw, sh)).is_ok() {
+                        self.shadow_key = skey;
+                    }
+                }
+            }
+        } else {
+            self.shadow.visual.set_visible(false);
+        }
 
         self.rim.visual.set_offset(x, y);
         if w >= 1.0 && h >= 1.0 {
@@ -174,7 +190,7 @@ pub struct Glass {
 impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
         let root = gfx.visual()?;
-        let shadow = gfx.visual()?;
+        let shadow = gfx.layer()?;
         let body = gfx.visual()?;
         body.set_size(overlay.0, overlay.1);
         let backdrop = gfx.visual()?;
@@ -187,7 +203,7 @@ impl Glass {
         let rim = gfx.layer()?;
         let above = gfx.visual()?;
 
-        root.insert_top(&shadow)?;
+        root.insert_top(&shadow.visual)?;
         root.insert_top(&body)?;
         root.insert_top(&rim.visual)?;
         root.insert_top(&above)?;
@@ -199,6 +215,9 @@ impl Glass {
             backdrop,
             tint,
             shadow,
+            shadow_bmp: None,
+            shadow_inset: 0.0,
+            shadow_key: (-1, -1),
             rim,
             rim_key: (-1, -1, -1),
             rim_colors: (Color::WHITE.alpha(0.0), Color::WHITE.alpha(0.0)),
@@ -237,19 +256,20 @@ impl Glass {
             Backdrop::Live | Backdrop::Solid => {
                 inner.wallpaper = false;
                 let surf = inner.gfx.solid_surface(p.solid)?;
-                inner.backdrop.set_content(&surf, 2.0, 2.0)?;
+                inner.backdrop.set_content(&surf, 16.0, 16.0)?;
                 inner.backdrop.set_stretch(true);
             }
         }
-        inner.tint.paint(2.0, 64.0, 1.0, |paint| paint.fill_gradient(paint.area(), 0.0, &[(0.0, p.tint.0), (1.0, p.tint.1)], false))?;
+        inner.tint.paint(16.0, 64.0, 1.0, |paint| paint.fill_gradient(paint.area(), 0.0, &[(0.0, p.tint.0), (1.0, p.tint.1)], false))?;
         inner.tint.stretch()?;
 
         inner.rim_colors = (p.rim, p.rim.alpha(p.rim.a * 0.3));
         inner.rim_key = (-1, -1, -1);
 
-        inner.shadow.set_content(&s.shadow, s.shadow_size, s.shadow_size)?;
-        inner.shadow.set_stretch(true);
+        inner.shadow_bmp = Some(s.shadow.clone());
+        inner.shadow_inset = s.shadow_inset;
         inner.shadow_reach = s.shadow_reach;
+        inner.shadow_key = (-1, -1);
 
         inner.apply_shape(Instant::now());
         Ok(())

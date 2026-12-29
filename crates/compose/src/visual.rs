@@ -9,7 +9,7 @@ use windows::core::{IUnknown, Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionEffect, IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionSurface, IDCompositionVisual, IDCompositionVisual2,
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_SOFT,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR, DCOMPOSITION_BORDER_MODE_HARD,
 };
 use windows_numerics::Matrix3x2;
 
@@ -379,7 +379,8 @@ impl Visual {
                 let _ = inner.raw.RemoveVisual(&child_raw);
             }
         }
-        unsafe { inner.raw.AddVisual(&child_raw, true, None::<&IDCompositionVisual>)? };
+        // DirectComposition: with NULL referenceVisual, insertAbove=false places the child on top (front-most).
+        unsafe { inner.raw.AddVisual(&child_raw, false, None::<&IDCompositionVisual>)? };
         inner.children.push(child.clone());
         inner.gfx.mark_dirty();
         Ok(())
@@ -394,7 +395,8 @@ impl Visual {
                 let _ = inner.raw.RemoveVisual(&child_raw);
             }
         }
-        unsafe { inner.raw.AddVisual(&child_raw, false, None::<&IDCompositionVisual>)? };
+        // DirectComposition: with NULL referenceVisual, insertAbove=true places the child at the bottom (back-most).
+        unsafe { inner.raw.AddVisual(&child_raw, true, None::<&IDCompositionVisual>)? };
         inner.children.push(child.clone());
         inner.gfx.mark_dirty();
         Ok(())
@@ -433,7 +435,7 @@ impl Visual {
         unsafe {
             inner.raw.SetContent(&unk)?;
             inner.raw.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)?;
-            inner.raw.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+            inner.raw.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
         }
         inner.content = Some(surf.clone());
         inner.content_size = (buf_w, buf_h);
@@ -552,6 +554,7 @@ impl Visual {
             clip.SetBottomLeftRadiusY2(q)?;
             clip.SetBottomRightRadiusX2(q)?;
             clip.SetBottomRightRadiusY2(q)?;
+            inner.raw.SetClip(&clip)?;
         }
         inner.gfx.mark_dirty();
         Ok(())

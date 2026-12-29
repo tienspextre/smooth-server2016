@@ -494,6 +494,29 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
     }
+    /// Draw a 9-slice bitmap stretched to `(w, h)` keeping corners of size `inset` unstretched.
+    pub(crate) fn nine_slice(&self, b: &Bitmap, inset: f32, w: f32, h: f32) {
+        let Some(img) = self.upload(b) else { return };
+        let (bw, bh) = (b.w as f32, b.h as f32);
+        let ix = inset.min(bw / 2.0).min(w / 2.0);
+        let iy = inset.min(bh / 2.0).min(h / 2.0);
+        let sx = [0.0, ix, bw - ix, bw];
+        let sy = [0.0, iy, bh - iy, bh];
+        let dx = [0.0, ix, w - ix, w];
+        let dy = [0.0, iy, h - iy, h];
+        for row in 0..3 {
+            for col in 0..3 {
+                let (sw, sh) = (sx[col + 1] - sx[col], sy[row + 1] - sy[row]);
+                let (dw, dh) = (dx[col + 1] - dx[col], dy[row + 1] - dy[row]);
+                if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+                    continue;
+                }
+                let src = D2D_RECT_F { left: sx[col], top: sy[row], right: sx[col + 1], bottom: sy[row + 1] };
+                let dst = D2D_RECT_F { left: dx[col], top: dy[row], right: dx[col + 1], bottom: dy[row + 1] };
+                unsafe { self.dc.DrawBitmap(&img, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None) }
+            }
+        }
+    }
 }
 
 impl Drop for Painter<'_> {

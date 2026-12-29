@@ -141,14 +141,14 @@ impl Gfx {
     /// Create a tiny solid-colour surface suitable for stretching to any rectangle.
     pub fn solid_surface(&self, col: Color) -> Result<IDCompositionSurface> {
         unsafe {
-            let surf = self.surfaces.borrow().CreateSurface(2, 2, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            let surf = self.surfaces.borrow().CreateSurface(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
             let mut at = POINT::default();
             let dc: ID2D1DeviceContext = surf.BeginDraw(None, &mut at)?;
             dc.SetDpi(96.0, 96.0);
             dc.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: at.x as f32, M32: at.y as f32 });
             dc.Clear(None);
             let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: col.r, g: col.g, b: col.b, a: col.a }, None)?;
-            dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: 2.0, bottom: 2.0 }, &brush);
+            dc.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: 16.0, bottom: 16.0 }, &brush);
             drop(dc);
             surf.EndDraw()?;
             self.mark_dirty();
@@ -158,7 +158,7 @@ impl Gfx {
     pub fn solid_visual(self: &Rc<Self>, col: Color) -> Result<Visual> {
         let v = self.visual()?;
         let surf = self.solid_surface(col)?;
-        v.set_content(&surf, 2.0, 2.0)?;
+        v.set_content(&surf, 16.0, 16.0)?;
         v.set_stretch(true);
         Ok(v)
     }
