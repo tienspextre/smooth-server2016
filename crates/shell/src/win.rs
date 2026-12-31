@@ -556,15 +556,46 @@ pub fn place(h: isize, x: i32, y: i32, w: i32, h_px: i32) {
 }
 /// Let the window take clicks in these rounded boxes (`left, top, right, bottom, radius`) only.
 pub fn region(input: isize, origin: (i32, i32), boxes: &[(i32, i32, i32, i32, i32)]) {
-    let (ox, oy) = origin;
+    regions(input, &[origin], boxes);
+}
+/// Apply the union of `boxes` offset by each origin in `origins`. Passing both the old and new
+/// origins before `place` keeps the cursor inside `input` across `SetWindowPos`.
+pub fn regions(input: isize, origins: &[(i32, i32)], boxes: &[(i32, i32, i32, i32, i32)]) {
     unsafe {
         let all = CreateRectRgn(0, 0, 0, 0);
-        for (l, t, r, b, q) in boxes {
-            let one = CreateRoundRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1, *q * 2, *q * 2);
-            CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
-            let _ = DeleteObject(one.into());
+        for &(ox, oy) in origins {
+            for &(l, t, r, b, q) in boxes {
+                let one = CreateRoundRectRgn(l - ox, t - oy, r - ox + 1, b - oy + 1, q * 2, q * 2);
+                CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
+                let _ = DeleteObject(one.into());
+            }
         }
         SetWindowRgn(hwnd(input), Some(all), false);
+    }
+}
+/// Drop any spurious `WM_MOUSELEAVE` queued while `input` was moved/re-masked if the pointer is
+/// still directly over `input`, and re-arm `TME_LEAVE`.
+pub fn keep_hover(input: isize) {
+    let h = hwnd(input);
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == h {
+            let mut msg = MSG::default();
+            let mut dropped = false;
+            while PeekMessageW(&mut msg, Some(h), 0x02A3, 0x02A3, PM_REMOVE).as_bool() {
+                dropped = true;
+            }
+            QUEUE.with_borrow_mut(|q| {
+                let before = q.len();
+                q.retain(|e| !matches!(e, Ev::Leave(w) if *w == input));
+                dropped |= q.len() != before;
+            });
+            if dropped {
+                WATCHED.set(input);
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+            }
+        }
     }
 }
 pub fn visible(h: isize, on: bool) {

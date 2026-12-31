@@ -118,9 +118,6 @@ pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
 }
 
-/// Room around the bar for its shadow, for magnified apps and for the light where the pointer calls it.
-const REACH: f32 = 40.0;
-
 /// How much of the bar a screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -199,17 +196,11 @@ pub struct Overlay {
     pub scale: f32,
     pub ctx: Ctx,
     pub show: isize,
-    /// How much of the screen `show` covers, from the edge of the bar.
-    reach: i32,
     pub edge: Edge,
-    /// How far the bar reaches from the edge, in units of the interface.
-    depth: f32,
     pub input: isize,
     pub input_bounds: (i32, i32, i32, i32),
     gfx: Rc<Gfx>,
     _target: Target,
-    /// Keeps everything in monitor coordinates as `show` resizes.
-    desk: Visual,
     /// One piece of glass from side to side, under the islands.
     band: Option<Glass>,
     /// A window fills this screen, up to the bar.
@@ -278,27 +269,23 @@ impl Overlay {
         let (scale, edge) = (m.scale * st.cfg.general.size / 100.0, st.cfg.bar.edge);
         // Not the topmost layer: live pictures of windows go above it.
         let target = gfx.target(show)?;
-        // Holds everything at its place on the screen, whatever the size of `show`.
-        let desk = gfx.visual()?;
-        target.root().insert_top(&desk)?;
+        // `show` stays full-screen on Server 2016 because DirectComposition has no `RelativeOffsetAdjustment`.
+        let root = target.root();
         let (bars, panels) = (gfx.visual()?, gfx.visual()?);
         let touch = Touch::new(gfx, edge.turn((620.0 * scale, 150.0 * scale)), Self::glow(st))?;
-        desk.insert_top(&touch.visual)?;
-        desk.insert_top(&bars)?;
-        desk.insert_top(&panels)?;
+        root.insert_top(&touch.visual)?;
+        root.insert_top(&bars)?;
+        root.insert_top(&panels)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
             scale,
             show,
-            reach: if edge.upright() { m.w } else { m.h },
             edge,
-            depth: layout::strip(st),
             input,
             input_bounds: (0, 0, 1, 1),
             gfx: gfx.clone(),
             _target: target,
-            desk,
             band: None,
             line: None,
             filled: false,
@@ -573,7 +560,6 @@ impl Overlay {
                 p.1 = edge.slide(p.1, (at - len / 2.0).clamp(0.0, (all - len).max(0.0)));
             }
         }
-        self.depth = layout::strip(st);
         if self.whole(st) {
             let (x, y) = edge.inward(-layout::sink(st));
             for (_, r) in places.iter_mut().filter(|p| edge.upright() || p.1.h <= views::bar::PILL_H) {
@@ -1001,10 +987,23 @@ impl Overlay {
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
             if bounds != self.input_bounds {
-                win::place(self.input, self.m.x + bounds.0, self.m.y + bounds.1, bounds.2, bounds.3);
+                let old_origin = (self.input_bounds.0, self.input_bounds.1);
+                let new_origin = (bounds.0, bounds.1);
+                if v.is_empty() {
+                    win::region(self.input, new_origin, &v);
+                    win::place(self.input, self.m.x + bounds.0, self.m.y + bounds.1, bounds.2, bounds.3);
+                } else {
+                    if old_origin != new_origin {
+                        win::regions(self.input, &[old_origin, new_origin], &v);
+                    }
+                    win::place(self.input, self.m.x + bounds.0, self.m.y + bounds.1, bounds.2, bounds.3);
+                    win::region(self.input, new_origin, &v);
+                }
                 self.input_bounds = bounds;
+            } else {
+                win::region(self.input, (bounds.0, bounds.1), &v);
             }
-            win::region(self.input, (bounds.0, bounds.1), &v);
+            win::keep_hover(self.input);
             self.region = v;
         }
     }
@@ -1367,34 +1366,6 @@ impl Overlay {
         win::visible(self.input, !gone);
     }
 
-    fn span(&mut self, deep: i32) {
-        if deep != self.reach {
-            self.reach = deep;
-            let r = strip_rect(&self.m, self.edge, deep);
-            win::place(self.show, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            self.desk.set_offset((self.m.x - r.left) as f32, (self.m.y - r.top) as f32);
-        }
-    }
-    /// Cover no more of the screen than what is drawn needs. Whoever lets you pick a window, like the Snipping Tool,
-    /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
-    fn fit(&mut self, now: Instant) -> Option<Instant> {
-        let open = [&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
-            || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
-            || !self.leaving.is_empty()
-            || !self.fading_drags.is_empty()
-            || self.shot_flight.is_some()
-            || self.held.is_some()
-            || self.target.iter().flatten().any(|f| f.at().is_some());
-        let furthest = self.bar.iter().map(|b| self.seat(b.1.rect).far()).fold(self.depth, f32::max);
-        let rest = (!open).then(|| ((furthest + REACH) * self.scale).ceil() as i32);
-        let full = if self.edge.upright() { self.m.w } else { self.m.h };
-        let left = self.bar.iter().map(|b| b.1.glass.left(now)).max().unwrap_or_default();
-        let h = |still| smooth_core::layout::show_height(self.reach, rest, full, still);
-        let (to, then) = (h(left.is_zero()), h(true));
-        self.span(to);
-        (to != then).then(|| now + left)
-    }
-
     /// What was open is gone, but the blur of the islands may still be the one from before.
     fn freshen(&self) {
         if matches!(self.style.backdrop, Backdrop::Live) {
@@ -1455,7 +1426,6 @@ impl Overlay {
             win::visible(self.show, false);
         }
         soon(self.hide_at);
-        soon(self.fit(now));
         next
     }
     pub fn raise(&self) {
