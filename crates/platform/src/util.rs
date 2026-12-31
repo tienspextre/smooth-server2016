@@ -501,9 +501,8 @@ pub fn foreground(w: HWND) {
         // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
         // programs; then only the way Alt+Tab goes is open.
         let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
-            let _ = SetForegroundWindow(w);
-        } else if !SetForegroundWindow(w).as_bool() {
+        let _ = SendInput(&nothing, size_of::<INPUT>() as i32);
+        if !SetForegroundWindow(w).as_bool() {
             SwitchToThisWindow(w, true);
         }
     }

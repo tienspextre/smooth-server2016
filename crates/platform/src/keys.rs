@@ -570,6 +570,8 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     // Before the shell gets to it, so the next key already goes to the switcher.
                     if matches!(key, Key::Switch(_) | Key::SwitchApp(_)) {
                         SWITCHING.store(true, Relaxed);
+                    } else if key == Key::SwitchDone {
+                        SWITCHING.store(false, Relaxed);
                     }
                     STATE.with_borrow(|(_, post)| {
                         if let Some(p) = post {

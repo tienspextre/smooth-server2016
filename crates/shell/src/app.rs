@@ -1516,16 +1516,34 @@ impl App {
             self.after(Tick::Hop, time.as_millis() as u64 + 40);
         }
     }
-    /// Another window came to the front.
-    fn activated(&mut self) {
-        let front = wins::foreground();
-        let h = wins::root_owner(front);
-        if self.screens.iter().any(|s| s.input == h) || h == 0 {
+    /// Resolve `front` to the taskbar window it represents, or `0` if it belongs to Smooth or does not exist.
+    fn resolve_window(&self, front: isize) -> isize {
+        if front == 0 || wins::is_ours(front) || self.screens.iter().any(|s| s.input == front) {
+            return 0;
+        }
+        let h = wins::task_window(front, |w| self.st.wins.iter().any(|x| x.hwnd == w));
+        if h == 0 || wins::is_ours(h) || self.screens.iter().any(|s| s.input == h) {
+            return 0;
+        }
+        h
+    }
+    /// Record an intermediate foreground window in MRU order without changing `st.active`.
+    fn note_used(&mut self, front: isize) {
+        if !wins::exists(front) {
             return;
         }
-        // A window can belong to another one and still have a place of its own in the list.
-        let own = self.st.wins.iter().any(|w| w.hwnd == front);
-        smooth_core::tasks::used(&mut self.recent, if own { front } else { h });
+        let h = self.resolve_window(front);
+        if h != 0 {
+            smooth_core::tasks::used(&mut self.recent, h);
+        }
+    }
+    /// Another window came to the front.
+    pub fn activated(&mut self) {
+        let h = self.resolve_window(wins::foreground());
+        if h == 0 {
+            return;
+        }
+        smooth_core::tasks::used(&mut self.recent, h);
         if self.st.active != h {
             self.screen_time();
             self.st.active = h;
@@ -1682,7 +1700,11 @@ impl App {
             }
             Msg::NotSaved(p) => self.not_saved(&p),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => {
+            Msg::Windows(wins::Change::Foreground(h)) => {
+                if h != 0 && h != wins::foreground() {
+                    self.note_used(h);
+                }
+                self.activated();
                 self.tray_foreground(false);
                 self.replace_start();
                 self.look_at_keyboard();
@@ -2863,7 +2885,7 @@ impl App {
         let Some(p) = self.shown.panel.take() else { return };
         self.cover();
         match p.what {
-            What::Switcher => self.clear_switch(),
+            What::Switcher if !self.switch_all.is_empty() => self.clear_switch(),
             What::Start => self.theirs.closed(),
             _ => {}
         }

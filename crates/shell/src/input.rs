@@ -1855,13 +1855,7 @@ impl App {
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
-            Key::SwitchDone => {
-                let to = self.st.switch.get(self.st.selected).copied();
-                self.end_switch(to.is_none());
-                if let Some(h) = to {
-                    wins::activate(h);
-                }
-            }
+            Key::SwitchDone => self.finish_switch(false),
         }
     }
     /// What Windows does with Win and a letter. Only asked for when Windows did not get to see the keys.
@@ -1925,16 +1919,31 @@ impl App {
             self.open(What::Switcher, Some(self.switch_on), None);
         }
     }
+    fn finish_switch(&mut self, clear_hook: bool) {
+        let to = self.st.switch.get(self.st.selected).copied();
+        self.end_switch_with(to.is_none(), clear_hook);
+        if let Some(h) = to {
+            wins::activate(h);
+            self.activated();
+        }
+    }
     fn end_switch(&mut self, back: bool) {
+        self.end_switch_with(back, true);
+    }
+    fn end_switch_with(&mut self, back: bool, clear_hook: bool) {
+        self.clear_switch_state(clear_hook);
         if self.panel() == Some(&What::Switcher) {
             self.close(back);
-        } else {
-            self.clear_switch();
         }
     }
     pub fn clear_switch(&mut self) {
+        self.clear_switch_state(true);
+    }
+    fn clear_switch_state(&mut self, clear_hook: bool) {
         self.cancel(Tick::Switcher);
-        keys::SWITCHING.store(false, Relaxed);
+        if clear_hook {
+            keys::SWITCHING.store(false, Relaxed);
+        }
         self.st.switch.clear();
         self.st.pointed = None;
         self.switch_all.clear();
@@ -1976,12 +1985,12 @@ impl App {
                 }
                 return;
             }
-            VK_RETURN => return self.key(keys::Key::SwitchDone),
+            VK_RETURN => return self.finish_switch(true),
             VIRTUAL_KEY(0x31..=0x39) if !filter => {
                 let i = (k.0 - VK_1.0) as usize;
                 if i < self.st.switch.len() {
                     self.st.selected = i;
-                    self.key(keys::Key::SwitchDone);
+                    self.finish_switch(true);
                 }
                 return;
             }

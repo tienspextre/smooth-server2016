@@ -263,6 +263,37 @@ pub fn menu_of(process: u32, known: impl Fn(isize) -> bool) -> bool {
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }
 }
+/// Does this window belong to Smooth itself?
+pub fn is_ours(h: isize) -> bool {
+    h != 0 && pid(hwnd(h)) == unsafe { GetCurrentProcessId() }
+}
+/// The taskbar window this window represents: the window itself or the nearest owner that is known (or belongs on the
+/// taskbar), falling back to its root owner so non-taskbar windows such as the desktop remain distinct.
+pub fn task_window(h: isize, known: impl Fn(isize) -> bool) -> isize {
+    if h == 0 {
+        return 0;
+    }
+    unsafe {
+        let root = GetAncestor(hwnd(h), GA_ROOT);
+        let mut cur = if root.is_invalid() { hwnd(h) } else { root };
+        let mut fallback = None;
+        for _ in 0..16 {
+            let cur_id = id(cur);
+            if known(cur_id) {
+                return cur_id;
+            }
+            if fallback.is_none() && stays(cur_id) {
+                fallback = Some(cur_id);
+            }
+            let Ok(owner) = GetWindow(cur, GW_OWNER) else { break };
+            if owner.is_invalid() || owner == cur {
+                break;
+            }
+            cur = owner;
+        }
+        fallback.unwrap_or_else(|| root_owner(h))
+    }
+}
 /// Every top-level window, seen or not.
 pub fn all() -> Vec<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -319,7 +350,10 @@ pub fn activate(h: isize) {
 /// Give it the keyboard, whatever state it is in.
 pub fn front(h: isize) {
     // Bring its open dialog, if there is one.
-    crate::util::foreground(unsafe { GetLastActivePopup(hwnd(h)) });
+    let w = hwnd(h);
+    let pop = unsafe { GetLastActivePopup(w) };
+    let target = if !pop.is_invalid() && unsafe { IsWindowVisible(pop).as_bool() } { pop } else { w };
+    crate::util::foreground(target);
 }
 
 /// Move what is maximised to the room there is now, for each screen: its number, the old room and the new one. Windows does that by
@@ -824,8 +858,8 @@ pub fn hide_bubble(h: isize) {
 pub enum Change {
     /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
     List,
-    /// Another process took the foreground.
-    Foreground,
+    /// Another process took the foreground; which window.
+    Foreground(isize),
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
     /// A taskbar window of Explorer was shown.
@@ -907,7 +941,7 @@ pub fn watch(post: Post<Change>) {
             EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED if (NO_BANNERS.load(Relaxed) || BANNERS.get().is_some()) && is_banner(h) => return banner(h, ev == EVENT_OBJECT_UNCLOAKED),
             EVENT_SYSTEM_FOREGROUND => {
                 follow(h);
-                Change::Foreground
+                Change::Foreground(id(h))
             }
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => Change::List,
