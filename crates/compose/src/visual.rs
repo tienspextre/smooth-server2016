@@ -133,8 +133,8 @@ impl Track {
                 let cycle_secs = if *repeat { elapsed.as_secs_f64() % dur_secs } else { elapsed.as_secs_f64() };
                 let frac = (cycle_secs / dur_secs).clamp(0.0, 1.0) as f32;
                 let mut seg = 0;
-                for i in 0..keys.len() - 1 {
-                    if frac >= keys[i].0 {
+                for (i, k) in keys.iter().enumerate().take(keys.len() - 1) {
+                    if frac >= k.0 {
                         seg = i;
                     }
                 }
@@ -567,7 +567,7 @@ impl Visual {
         inner.animating = true;
         let weak = self.downgrade();
         inner.gfx.add_anim(Box::new(move |now| {
-            let Some(v) = weak.upgrade() else { return None };
+            let v = weak.upgrade()?;
             let mut inner = v.inner.borrow_mut();
             let mut next: Option<Instant> = None;
             let mut dirty_t = false;

@@ -140,7 +140,7 @@ impl Frame {
         inner.animating = true;
         let weak = Rc::downgrade(&self.inner);
         inner.gfx.add_anim(Box::new(move |t| {
-            let Some(rc) = weak.upgrade() else { return None };
+            let rc = weak.upgrade()?;
             let mut inner = rc.borrow_mut();
             inner.apply(t);
             if inner.values.iter().all(|v| v.settled(t)) {
@@ -297,7 +297,7 @@ impl Wave {
             inner.animating = true;
             let weak = Rc::downgrade(&self.inner);
             inner.gfx.add_anim(Box::new(move |t| {
-                let Some(rc) = weak.upgrade() else { return None };
+                let rc = weak.upgrade()?;
                 let mut inner = rc.borrow_mut();
                 let dur = inner.dur.as_secs_f32();
                 let frac = if dur <= 0.0 { 1.0 } else { (t.saturating_duration_since(inner.start).as_secs_f32() / dur).clamp(0.0, 1.0) };
@@ -524,7 +524,7 @@ impl Lens {
             inner.animating = true;
             let weak = Rc::downgrade(&self.inner);
             inner.gfx.add_anim(Box::new(move |t| {
-                let Some(rc) = weak.upgrade() else { return None };
+                let rc = weak.upgrade()?;
                 let mut inner = rc.borrow_mut();
                 let secs = inner.k_dur.as_secs_f32();
                 let frac = if secs <= 0.0 { 1.0 } else { (t.saturating_duration_since(inner.k_start).as_secs_f32() / secs).clamp(0.0, 1.0) };

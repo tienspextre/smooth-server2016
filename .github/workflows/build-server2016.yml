@@ -17,7 +17,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
-      - run: cargo clippy --workspace --all-targets --locked
+      - name: Run clippy
+        shell: pwsh
+        run: |
+          $out = cargo clippy --workspace --all-targets --locked --keep-going --message-format=json
+          $code = $LASTEXITCODE
+          foreach ($line in $out) {
+            $m = $line | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($m -and $m.reason -eq "compiler-message" -and $m.message.level -in @("error", "warning")) {
+              Write-Host $m.message.rendered
+              $s = $m.message.spans | Where-Object { $_.is_primary } | Select-Object -First 1
+              $msg = ($m.message.rendered -replace "%", "%25" -replace "`r", "%0D" -replace "`n", "%0A")
+              if ($s) {
+                Write-Host "::$($m.message.level) file=$($s.file_name),line=$($s.line_start)::$msg"
+              } else {
+                Write-Host "::$($m.message.level)::$msg"
+              }
+            }
+          }
+          if ($code -ne 0) { exit $code }
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p smooth-shell
       - run: target\release\smooth.exe --version
