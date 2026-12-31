@@ -642,13 +642,10 @@ pub fn tenths(v: f64) -> String {
 pub mod tests {
     use super::*;
     use smooth_core::edit::{Preedit, TextBox};
-    use windows::System::DispatcherQueueController;
-    use windows::Win32::System::WinRT::*;
 
     /// Draws views out of sight, to see what they record.
     pub struct Easel {
         gfx: Rc<smooth_compose::Gfx>,
-        _queue: DispatcherQueueController,
     }
     impl Easel {
         pub fn new() -> Self {
@@ -658,10 +655,7 @@ pub mod tests {
             STAYS.call_once(|| {
                 let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
             });
-            // The compositor wants a queue on its thread.
-            let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
-            let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-            Self { gfx: smooth_compose::Gfx::new().unwrap(), _queue }
+            Self { gfx: smooth_compose::Gfx::new().unwrap() }
         }
         pub fn draw(&self, st: &State, ctx: Ctx, (w, h): (f32, f32), view: impl FnOnce(&mut Ui)) -> Out {
             let mut out = Out::default();

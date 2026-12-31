@@ -7,7 +7,7 @@ use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
-use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
+use smooth_compose::{Ease, Gfx, Glass, GlassStyle, Layer, Prop, Shape, Visual};
 use smooth_core::color::Color;
 use smooth_core::config::Edge;
 use smooth_core::date::Date;
@@ -17,9 +17,7 @@ use smooth_motion::{Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use windows::core::*;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
+use windows::core::Result;
 
 /// What painting needs to know.
 pub struct Cx<'a> {
@@ -67,7 +65,7 @@ const DRAG_SIZE: f32 = views::start::ICON_SIZE + 8.0;
 
 /// One small layer follows the pointer without repainting the grid. Losing capture drops it too.
 pub struct DragIcon {
-    host: ContainerVisual,
+    host: Visual,
     layer: Layer,
 }
 
@@ -78,20 +76,20 @@ impl DragIcon {
 
     pub fn move_to(&self, x: f32, y: f32, scale: f32) {
         let half = DRAG_SIZE / 2.0;
-        let _ = self.layer.visual.SetOffset(Vector3 { X: ((x - half) * scale).round(), Y: ((y - half - 10.0) * scale).round(), Z: 0.0 });
+        self.layer.visual.set_offset(((x - half) * scale).round(), ((y - half - 10.0) * scale).round());
     }
 }
 
 impl Drop for DragIcon {
     fn drop(&mut self) {
-        let _ = self.host.Children().and_then(|c| c.Remove(&self.layer.visual));
+        let _ = self.host.remove(&self.layer.visual);
     }
 }
 
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
-    clip: ContainerVisual,
-    scroller: ContainerVisual,
+    clip: Visual,
+    scroller: Visual,
     strips: BTreeMap<i32, Layer>,
     /// Only during a drag. The tile and its label travel together in the scroller.
     pins: HashMap<Tile, (Layer, Rect, bool)>,
@@ -100,7 +98,7 @@ struct Body {
     focus: Option<Frame>,
     caret: Option<Caret>,
     /// The mark that shows how far down the list is.
-    thumb: SpriteVisual,
+    thumb: Visual,
     /// The pointer is at it, so it stays in sight and can be dragged.
     held: bool,
     area: Rect,
@@ -127,23 +125,21 @@ fn hover(cx: &Cx, area: (f32, f32)) -> Result<Frame> {
 }
 
 impl Body {
-    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32, day: Option<Date>) -> Result<Body> {
-        let c = &cx.gfx.compositor;
+    fn new(cx: &Cx, host: &Visual, area: Rect, total: f32, day: Option<Date>) -> Result<Body> {
         let k = cx.scale;
         let a = px(area, k);
-        let clip = c.CreateContainerVisual()?;
-        clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0.0 })?;
-        clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
-        clip.SetClip(&c.CreateInsetClip()?)?;
-        let scroller = c.CreateContainerVisual()?;
-        clip.Children()?.InsertAtTop(&scroller)?;
+        let clip = cx.gfx.visual()?;
+        clip.set_offset(a.x, a.y);
+        clip.set_size(a.w, a.h);
+        clip.set_clip_rect(rect(0.0, 0.0, a.w, a.h))?;
+        let scroller = cx.gfx.visual()?;
+        clip.insert_top(&scroller)?;
         let hover = hover(cx, (a.w, total * k))?;
-        scroller.Children()?.InsertAtTop(&hover.visual)?;
-        let thumb = c.CreateSpriteVisual()?;
-        thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
-        thumb.SetOpacity(0.0)?;
-        clip.Children()?.InsertAtTop(&thumb)?;
-        host.Children()?.InsertAtTop(&clip)?;
+        scroller.insert_top(&hover.visual)?;
+        let thumb = cx.gfx.solid_visual(cx.st.pal.faint)?;
+        thumb.set_opacity(0.0);
+        clip.insert_top(&thumb)?;
+        host.insert_top(&clip)?;
         Ok(Body {
             clip,
             scroller,
@@ -173,11 +169,10 @@ impl Body {
         let (top, end) = self.pushed.filter(|p| p.0.elapsed().as_secs() < 2).map_or((self.scroll, self.scroll), |p| (p.1.min(self.scroll), p.1.max(self.scroll)));
         let from = (((top - tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let to = (((end + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
-        let kids = self.scroller.Children()?;
         self.strips.retain(|i, l| {
             let keep = (from - !again as i32..=to + !again as i32).contains(i);
             if !keep {
-                let _ = kids.Remove(&l.visual);
+                let _ = self.scroller.remove(&l.visual);
             }
             keep
         });
@@ -205,11 +200,11 @@ impl Body {
             })?;
             if fresh {
                 let top = (y * k).round();
-                l.visual.SetOffset(Vector3 { X: 0.0, Y: top, Z: 0.0 })?;
+                l.visual.set_offset(0.0, top);
                 if self.limit() > 0.0 {
-                    soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
+                    soft_edges(cx.gfx, l, &self.scroller, top, self.area.h * k, self.total * k, 26.0 * k)?;
                 }
-                kids.InsertAtBottom(&l.visual)?;
+                self.scroller.insert_bottom(&l.visual)?;
             }
         }
         if !self.pins.is_empty() || !self.out.pin_cells.is_empty() && cx.st.pin_drag.is_some() {
@@ -219,14 +214,14 @@ impl Body {
             Some((r, q)) => {
                 if self.ring.is_none() {
                     let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.st.pal.accent)?;
-                    kids.InsertAtTop(&f.visual)?;
+                    self.scroller.insert_top(&f.visual)?;
                     self.ring = Some(f);
                 }
                 self.ring.as_ref().unwrap().go(px(r, k), q * k, cx.motion.follow(), Duration::ZERO)?;
             }
             None => {
                 if let Some(f) = self.ring.take() {
-                    kids.Remove(&f.visual)?;
+                    self.scroller.remove(&f.visual)?;
                 }
             }
         }
@@ -234,13 +229,13 @@ impl Body {
             (Some(r), Some(c)) => c.place(px(r, k))?,
             (Some(r), None) => {
                 let c = Caret::new(cx.gfx, cx.st.pal.accent)?;
-                kids.InsertAtTop(&c.visual)?;
+                self.scroller.insert_top(&c.visual)?;
                 c.place(px(r, k))?;
                 self.caret = Some(c);
             }
             (None, _) => {
                 if let Some(c) = self.caret.take() {
-                    kids.Remove(&c.visual)?;
+                    self.scroller.remove(&c.visual)?;
                 }
             }
         }
@@ -261,7 +256,6 @@ impl Body {
         self.mark(cx.scale, spring)
     }
     fn moving_pins(&mut self, cx: &Cx, w: &What) -> Result<()> {
-        let kids = self.scroller.Children()?;
         let mut old = std::mem::take(&mut self.pins);
         if let Some(d) = cx.st.pin_drag.as_ref().filter(|d| d.folder.is_some() == matches!(w, What::StartFolder(_))) {
             for (i, tile) in d.tiles.iter().enumerate() {
@@ -280,10 +274,10 @@ impl Body {
                     Some(l) => l,
                     None => {
                         let l = cx.gfx.layer()?;
-                        kids.InsertAtTop(&l.visual)?;
+                        self.scroller.insert_top(&l.visual)?;
                         let start = px(self.out.pin_cells.get(i).copied().unwrap_or(cell), cx.scale);
                         glide(&l.visual, start.x, start.y, None)?;
-                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+                        l.visual.set_center(r.w / 2.0, r.h / 2.0);
                         (l, start, false)
                     }
                 };
@@ -304,7 +298,7 @@ impl Body {
             }
         }
         for (layer, ..) in old.into_values() {
-            kids.Remove(&layer.visual)?;
+            self.scroller.remove(&layer.visual)?;
         }
         Ok(())
     }
@@ -331,7 +325,7 @@ impl Body {
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
         let (y, h) = self.marked();
         let w = if self.held { 6.0 } else { 3.0 };
-        self.thumb.SetSize(Vector2 { X: (w * k).round(), Y: h * k })?;
+        self.thumb.set_size((w * k).round(), h * k);
         let x = if self.rtl { 1.0 } else { self.area.w - w - 1.0 };
         glide(&self.thumb, (x * k).round(), y * k, spring)
     }
@@ -377,16 +371,19 @@ impl Body {
         Ok(far)
     }
     /// Show for a moment where we are.
-    fn glimpse(&self, cx: &Cx) -> Result<()> {
+    fn glimpse(&self, _cx: &Cx) -> Result<()> {
         if self.held {
             return Ok(());
         }
-        let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
-        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
-            a.InsertKeyFrame(t, v)?;
-        }
-        a.SetDuration(smooth_compose::glass::span(Duration::from_millis(900)))?;
-        self.thumb.StartAnimation(h!("Opacity"), &a)
+        self.thumb.animate_keys(
+            Prop::Opacity,
+            None,
+            &[(0.1, 1.0, Ease::Linear), (0.6, 1.0, Ease::Linear), (1.0, 0.0, Ease::Linear)],
+            Duration::from_millis(900),
+            Duration::ZERO,
+            false,
+        );
+        Ok(())
     }
     /// Begin where the page before this one had got to.
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
@@ -401,7 +398,7 @@ impl Body {
 /// the pointer, the picture inside gives way and hops.
 struct Live {
     sprite: Sprite,
-    pic: Option<(ContainerVisual, Layer)>,
+    pic: Option<(Visual, Layer)>,
     dot: Option<Frame>,
     /// On the picture, and a part of it, so it grows and hops along. Painted apart, for it reaches over the edge.
     badge: Option<Layer>,
@@ -410,12 +407,12 @@ impl Live {
     fn wear(&mut self, cx: &Cx, s: &Sprite) -> Result<()> {
         let Some((_, l)) = &self.pic else { return Ok(()) };
         let Some(b) = &s.badge else {
-            return self.badge.take().map_or(Ok(()), |old| l.visual.Children()?.Remove(&old.visual));
+            return self.badge.take().map_or(Ok(()), |old| l.visual.remove(&old.visual));
         };
         let new = self.badge.is_none();
         if new {
             let v = cx.gfx.layer()?;
-            l.visual.Children()?.InsertAtTop(&v.visual)?;
+            l.visual.insert_top(&v.visual)?;
             self.badge = Some(v);
         }
         let Some(v) = &self.badge else { return Ok(()) };
@@ -423,8 +420,8 @@ impl Live {
             let (k, at) = (cx.scale, b.place(s.r));
             v.paint(at.w, at.h, k * 2.0, |p| b.draw(p, p.area()))?;
             v.stretch()?;
-            v.visual.SetSize(Vector2 { X: at.w * k, Y: at.h * k })?;
-            v.visual.SetOffset(Vector3 { X: ((at.x - s.r.x) * k).round(), Y: ((at.y - s.r.y) * k).round(), Z: 0.0 })?;
+            v.visual.set_size(at.w * k, at.h * k);
+            v.visual.set_offset(((at.x - s.r.x) * k).round(), ((at.y - s.r.y) * k).round());
         }
         Ok(())
     }
@@ -456,8 +453,8 @@ pub const STEP: f32 = 6.0;
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
-    root: ContainerVisual,
-    above: ContainerVisual,
+    root: Visual,
+    above: Visual,
     chrome: Layer,
     size: Rect,
     body: Option<Body>,
@@ -472,7 +469,7 @@ pub struct Page {
     verse: Option<(Rect, String, Verse)>,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
-    gone: Vec<(ContainerVisual, Visual, Instant)>,
+    gone: Vec<(Visual, Visual, Instant)>,
     turned: bool,
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
@@ -486,12 +483,11 @@ fn ring_spring(follow: Option<Spring>, has_thumbs: bool) -> Option<Spring> {
 
 impl Page {
     fn new(cx: &Cx, glass: &Glass) -> Result<Page> {
-        let c = &cx.gfx.compositor;
-        let (root, above) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let (root, above) = (cx.gfx.visual()?, cx.gfx.visual()?);
         let chrome = cx.gfx.layer()?;
-        root.Children()?.InsertAtTop(&chrome.visual)?;
-        glass.content.Children()?.InsertAtTop(&root)?;
-        glass.above.Children()?.InsertAtTop(&above)?;
+        root.insert_top(&chrome.visual)?;
+        glass.content.insert_top(&root)?;
+        glass.above.insert_top(&above)?;
         Ok(Page {
             root,
             above,
@@ -514,10 +510,8 @@ impl Page {
         })
     }
 
-    fn drop_part(&self, v: &impl Interface) {
-        if let Ok(v) = v.cast::<Visual>() {
-            let _ = self.root.Children().and_then(|c| c.Remove(&v));
-        }
+    fn drop_part(&self, v: &Visual) {
+        let _ = self.root.remove(v);
     }
 
     /// The scrolled part a place is in.
@@ -568,7 +562,7 @@ impl Page {
     fn retire(&mut self, cx: &Cx, old: Body) -> Result<()> {
         let out = cx.motion.content_out();
         fade(&old.clip, None, 0.0, out, Duration::ZERO)?;
-        self.gone.push((self.root.clone(), old.clip.cast()?, Instant::now() + out));
+        self.gone.push((self.root.clone(), old.clip, Instant::now() + out));
         Ok(())
     }
 
@@ -590,10 +584,10 @@ impl Page {
         let soft = swap && matches!(w, What::Island(_)) && !cx.motion.content_in().is_zero();
         if soft {
             let new = cx.gfx.layer()?;
-            self.root.Children()?.InsertAbove(&new.visual, &self.chrome.visual)?;
+            self.root.insert_above(&new.visual, &self.chrome.visual)?;
             let old = std::mem::replace(&mut self.chrome, new);
             fade(&self.chrome.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-            self.part_out(cx, old.visual.cast()?, true)?;
+            self.part_out(cx, old.visual, true)?;
         }
         let mut out = Out::default();
         self.chrome.paint(at.w, at.h, k, |p| {
@@ -628,13 +622,13 @@ impl Page {
     }
 
     fn parts(&mut self, cx: &Cx, soft: bool) -> Result<()> {
-        let (k, pal, kids) = (cx.scale, &cx.st.pal, self.root.Children()?);
+        let (k, pal) = (cx.scale, &cx.st.pal);
         let area = (self.size.w, self.size.h);
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
                     let f = Frame::new(cx.gfx, area, (2.0 * k).round(), pal.accent)?;
-                    kids.InsertAtTop(&f.visual)?;
+                    self.root.insert_top(&f.visual)?;
                     self.ring = Some(f);
                 }
                 let spring = ring_spring(cx.motion.follow(), !self.out.thumbs.is_empty());
@@ -658,20 +652,20 @@ impl Page {
                     }
                     _ => {
                         if let Some(w) = self.wave.take() {
-                            self.part_out(cx, w.2.visual.cast()?, soft)?;
+                            self.part_out(cx, w.2.visual, soft)?;
                         }
                         let w = Wave::new(cx.gfx, r, c)?;
                         if soft {
                             fade(&w.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         }
-                        kids.InsertAtTop(&w.visual)?;
+                        self.root.insert_top(&w.visual)?;
                         self.wave = Some((r, c, w));
                     }
                 }
             }
             None => {
                 if let Some(w) = self.wave.take() {
-                    self.part_out(cx, w.2.visual.cast()?, soft)?;
+                    self.part_out(cx, w.2.visual, soft)?;
                 }
             }
         }
@@ -680,19 +674,19 @@ impl Page {
                 let r = px(r, k);
                 if self.marquee.as_ref().is_none_or(|m| m.0 != r || m.1 != t) {
                     if let Some(m) = self.marquee.take() {
-                        self.part_out(cx, m.2.visual.cast()?, soft)?;
+                        self.part_out(cx, m.2.visual, soft)?;
                     }
                     let m = Marquee::new(cx.gfx, r, k, &t, s, cx.st.rtl && reads_rtl(&t))?;
                     if soft {
                         fade(&m.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     }
-                    kids.InsertAtTop(&m.visual)?;
+                    self.root.insert_top(&m.visual)?;
                     self.marquee = Some((r, t, m));
                 }
             }
             None => {
                 if let Some(m) = self.marquee.take() {
-                    self.part_out(cx, m.2.visual.cast()?, soft)?;
+                    self.part_out(cx, m.2.visual, soft)?;
                 }
             }
         }
@@ -701,13 +695,13 @@ impl Page {
                 let r = px(r, k);
                 if self.verse.as_ref().is_none_or(|v| v.0 != r) {
                     if let Some(v) = self.verse.take() {
-                        self.part_out(cx, v.2.visual.cast()?, soft)?;
+                        self.part_out(cx, v.2.visual, soft)?;
                     }
                     let v = Verse::new(cx.gfx, r)?;
                     if soft {
                         fade(&v.visual, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                     }
-                    kids.InsertAtTop(&v.visual)?;
+                    self.root.insert_top(&v.visual)?;
                     self.verse = Some((r, String::new(), v));
                 }
                 // Another theme writes the same words anew.
@@ -720,7 +714,7 @@ impl Page {
             }
             None => {
                 if let Some(v) = self.verse.take() {
-                    self.part_out(cx, v.2.visual.cast()?, soft)?;
+                    self.part_out(cx, v.2.visual, soft)?;
                 }
             }
         }
@@ -728,7 +722,7 @@ impl Page {
             Some(r) => {
                 if self.caret.is_none() {
                     let c = Caret::new(cx.gfx, pal.accent)?;
-                    kids.InsertAtTop(&c.visual)?;
+                    self.root.insert_top(&c.visual)?;
                     self.caret = Some(c);
                 }
                 self.caret.as_ref().unwrap().place(px(r, k))?;
@@ -745,7 +739,6 @@ impl Page {
     /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
     fn sprites(&mut self, cx: &Cx) -> Result<()> {
         let k = cx.scale;
-        let kids = self.above.Children()?;
         let edge = cx.st.cfg.bar.edge;
         let (long, deep) = edge.turn((self.size.w, self.size.h));
         let list = std::mem::take(&mut self.out.sprites);
@@ -761,7 +754,7 @@ impl Page {
                 Drawn::Dot(col) => {
                     if live.dot.is_none() {
                         let f = Frame::new(cx.gfx, edge.turn((long * 4.0, deep * 2.0)), 0.0, *col)?;
-                        kids.InsertAtBottom(&f.visual)?;
+                        self.above.insert_bottom(&f.visual)?;
                         live.dot = Some(f);
                     }
                     let d = live.dot.as_ref().unwrap();
@@ -773,9 +766,9 @@ impl Page {
                 _ => {
                     let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
                     if live.pic.is_none() {
-                        let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
-                        holder.Children()?.InsertAtTop(&l.visual)?;
-                        kids.InsertAtTop(&holder)?;
+                        let (holder, l) = (cx.gfx.visual()?, cx.gfx.layer()?);
+                        holder.insert_top(&l.visual)?;
+                        self.above.insert_top(&holder)?;
                         live.pic = Some((holder, l));
                     }
                     let (holder, l) = live.pic.as_ref().unwrap();
@@ -787,19 +780,19 @@ impl Page {
                             draw_sprite(p, &cx.st.pal, &s.draw, a)
                         })?;
                         l.stretch()?;
-                        l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                        holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
+                        l.visual.set_size(r.w, r.h);
+                        holder.set_size(r.w, r.h);
                     }
                     if fresh {
                         // It stands on the edge of the screen; the mark turns around its middle.
                         let ground = if s.draw.turns() { (0.5, 0.5) } else { edge.anchor() };
-                        l.visual.SetCenterPoint(Vector3 { X: r.w * ground.0, Y: r.h * ground.1, Z: 0.0 })?;
+                        l.visual.set_center(r.w * ground.0, r.h * ground.1);
                     }
                     if fresh && s.magnify {
                         let ground = edge.anchor();
-                        holder.SetCenterPoint(Vector3 { X: r.w * ground.0, Y: r.h * ground.1, Z: 0.0 })?;
+                        holder.set_center(r.w * ground.0, r.h * ground.1);
                         if cx.st.cfg.bar.magnify && !cx.motion.reduced {
-                            cx.lens.attach(&holder.cast()?, 92.0 * k, cx.st.cfg.bar.grows(), edge.upright())?;
+                            cx.lens.attach(holder, 92.0 * k, cx.st.cfg.bar.grows(), edge.upright())?;
                         }
                     }
                     if self.held.as_deref() != Some(&s.key) {
@@ -820,9 +813,9 @@ impl Page {
             let v: Visual = match (&l.pic, &l.dot) {
                 (Some((holder, l)), _) => {
                     zoom(&l.visual, None, 0.4, out)?;
-                    holder.cast()?
+                    holder.clone()
                 }
-                (_, Some(d)) => d.visual.cast()?,
+                (_, Some(d)) => d.visual.clone(),
                 _ => continue,
             };
             fade(&v, None, 0.0, out, Duration::ZERO)?;
@@ -834,9 +827,8 @@ impl Page {
     }
     fn raise_held(&self) -> Result<()> {
         if let Some((holder, _)) = self.held.as_ref().and_then(|k| self.sprites.get(k)?.pic.as_ref()) {
-            let kids = self.above.Children()?;
-            kids.Remove(holder)?;
-            kids.InsertAtTop(holder)?;
+            self.above.remove(holder)?;
+            self.above.insert_top(holder)?;
         }
         Ok(())
     }
@@ -857,15 +849,15 @@ impl Page {
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
         let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
         let up = |by: f32| cx.st.cfg.bar.edge.inward(by * cx.scale);
-        let v: Visual = l.visual.cast()?;
+        let v = &l.visual;
         match p {
             _ if cx.motion.reduced => Ok(()),
-            Poke::Down => scale(&v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
-            Poke::Up => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
-            Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
+            Poke::Down => scale(v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
+            Poke::Up => scale(v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
+            Poke::Hop(_) if cx.motion.hop().is_zero() => scale(v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
             // A smaller hop takes less time.
-            Poke::Hop(high) => play::hop(&v, up(high), cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
-            Poke::Dip => play::dip(&v, up(-7.0), cx.motion.bounce()),
+            Poke::Hop(high) => play::hop(v, up(high), cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
+            Poke::Dip => play::dip(v, up(-7.0), cx.motion.bounce()),
         }
     }
     /// The pictures come out one after another, starting at the pointer. `at` is where along the page that is.
@@ -877,7 +869,7 @@ impl Page {
             let far = (edge.turn(l.sprite.r.center_point()).0 - at).abs();
             let after = after + cx.motion.wave(far * 2.2);
             let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
-            let (offset, from) = if edge.upright() { (h!("Offset.X"), x) } else { (h!("Offset.Y"), y) };
+            let (offset, from) = if edge.upright() { (Prop::OffsetX, x) } else { (Prop::OffsetY, y) };
             go(&p.visual, offset, on.map(|_| from), 0.0, on, after)?;
             scale(&p.visual, on.map(|_| 0.3), 1.0, on, after)?;
         }
@@ -889,7 +881,7 @@ impl Page {
             return Ok(());
         }
         match self.sprites.values().find(|l| l.sprite.draw.turns()).and_then(|l| l.pic.as_ref()) {
-            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
+            Some((_, l)) => go(&l.visual, Prop::Rotation, None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
             None => Ok(()),
         }
     }
@@ -910,21 +902,21 @@ impl Page {
         let c = cx.st.pal.glow;
         let light = c.alpha((c.a * 3.2).min(0.5));
         // Above what is painted, below what moves.
-        let (host, above, x, y): (_, Visual, _, _) = match self.part(p) {
-            Some(b) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll),
-            _ => (self.root.clone(), self.chrome.visual.cast()?, x, y),
+        let (host, above, x, y) = match self.part(p) {
+            Some(b) => (b.scroller.clone(), b.hover.visual.clone(), x - b.area.x, y - b.area.y + b.scroll),
+            _ => (self.root.clone(), self.chrome.visual.clone(), x, y),
         };
         let v = play::bloom(cx.gfx, px(r, k), q * k, (x * k, y * k), light, time)?;
-        host.Children()?.InsertAbove(&v, &above)?;
-        self.gone.push((host, v.cast()?, Instant::now() + time));
+        host.insert_above(&v, &above)?;
+        self.gone.push((host, v, Instant::now() + time));
         Ok(())
     }
 
     pub fn drag_icon(&self, cx: &Cx, tile: &smooth_core::start::Tile) -> Result<DragIcon> {
         let layer = cx.gfx.layer()?;
         layer.paint(DRAG_SIZE, DRAG_SIZE, cx.scale, |p| views::start::drag_icon(&Ui::new(p, cx.st, cx.ctx), tile))?;
-        layer.visual.SetOpacity(0.85)?;
-        self.above.Children()?.InsertAtTop(&layer.visual)?;
+        layer.visual.set_opacity(0.85);
+        self.above.insert_top(&layer.visual)?;
         Ok(DragIcon { host: self.above.clone(), layer })
     }
 
@@ -1009,7 +1001,7 @@ impl Page {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = hover(cx, (self.size.w, self.size.h))?;
-                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    self.root.insert_above(&f.visual, &self.chrome.visual)?;
                     self.hover = Some(f);
                 }
                 let f = self.hover.as_ref().unwrap();
@@ -1054,7 +1046,7 @@ impl Page {
             Place::Chrome(_) => {
                 if self.focus.is_none() {
                     let f = make(self.size.w, self.size.h)?;
-                    self.root.Children()?.InsertAtTop(&f.visual)?;
+                    self.root.insert_top(&f.visual)?;
                     self.focus = Some(f);
                 }
                 self.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)
@@ -1063,7 +1055,7 @@ impl Page {
                 let Some(b) = (if matches!(p, Place::Day(_)) { &mut self.day } else { &mut self.body }) else { return Ok(()) };
                 if b.focus.is_none() {
                     let f = make(b.area.w * k, b.total * k)?;
-                    b.scroller.Children()?.InsertAtTop(&f.visual)?;
+                    b.scroller.insert_top(&f.visual)?;
                     b.focus = Some(f);
                 }
                 b.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)?;
@@ -1142,7 +1134,7 @@ impl Page {
         if !into.is_zero() {
             for v in [&self.root, &self.above] {
                 fade(v, Some(0.0), 1.0, into, motion.content_out() / 2)?;
-                v.SetCenterPoint(Vector3 { X: self.size.w * ax, Y: self.size.h * ay, Z: 0.0 })?;
+                v.set_center(self.size.w * ax, self.size.h * ay);
                 zoom(v, Some(0.95), 1.0, into * 3)?;
             }
         }
@@ -1153,14 +1145,14 @@ impl Page {
         fade(&self.above, None, 0.0, time, Duration::ZERO)
     }
     fn remove(&self, glass: &Glass) {
-        let _ = glass.content.Children().and_then(|c| c.Remove(&self.root));
-        let _ = glass.above.Children().and_then(|c| c.Remove(&self.above));
+        let _ = glass.content.remove(&self.root);
+        let _ = glass.above.remove(&self.above);
     }
     fn tick(&mut self, now: Instant) -> Option<Instant> {
         // Touching the compositor without need would wake this thread again, forever.
         self.gone.retain(|(host, v, t)| {
             if now >= *t {
-                let _ = host.Children().and_then(|c| c.Remove(v));
+                let _ = host.remove(v);
             }
             now < *t
         });
@@ -1254,7 +1246,7 @@ impl Surface {
                 if let Some(at) = ring {
                     let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
                     f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
-                    next.root.Children()?.InsertAtTop(&f.visual)?;
+                    next.root.insert_top(&f.visual)?;
                     next.size = px(r, cx.scale);
                     self.glass.pin(&next.root, next.size.w, next.size.h)?;
                     self.glass.pin(&next.above, next.size.w, next.size.h)?;

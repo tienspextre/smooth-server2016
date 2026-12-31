@@ -519,6 +519,20 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Like `thread`, but initializes COM as a single-threaded apartment for Shell APIs (`IExtractIconW`, `IShellItemImageFactory`).
+pub fn sta_thread(name: &str, f: impl FnOnce() + Send + 'static) {
+    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        f();
+        if init {
+            CoUninitialize();
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("cannot start a thread: {e}");
+    }
+}
+
 /// Ends the thread this runs on, here and now. What it holds stays as it is.
 pub fn end_thread() -> ! {
     unsafe { ExitThread(0) }

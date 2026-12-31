@@ -69,6 +69,51 @@ pub struct Shared {
 /// The size of a line of text, by its text, size, weight and digits.
 type Widths = HashMap<(String, u32, u16, char), (f32, f32)>;
 
+fn has_family_in(dwrite: &IDWriteFactory, name: &str) -> bool {
+    unsafe {
+        let mut c = None;
+        let (mut i, mut ok) = (0, BOOL(0));
+        dwrite.GetSystemFontCollection(&mut c, false).is_ok()
+            && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok())
+            && ok.as_bool()
+    }
+}
+
+fn default_family(dwrite: &IDWriteFactory) -> (HSTRING, HSTRING) {
+    if has_family_in(dwrite, "Segoe UI Variable Text") {
+        ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())
+    } else {
+        ("Segoe UI".into(), "Segoe UI".into())
+    }
+}
+
+/// Maps Segoe Fluent Icons code points missing from Server 2016's Segoe MDL2 Assets (v1.55)
+/// to verified MDL2 equivalents.
+fn mdl2_fallback(glyph: char) -> char {
+    match glyph {
+        '\u{F384}' => '\u{EB55}', // OFFLINE -> EthernetError
+        '\u{E917}' => '\u{E708}', // HIBERNATE -> QuietHours
+        '\u{F3B1}' => '\u{E89B}', // SIGN_OUT -> LeaveChat
+        '\u{F5B0}' => '\u{E768}', // PLAY -> Play
+        '\u{F8AE}' => '\u{E769}', // PAUSE -> Pause
+        '\u{F8AD}' => '\u{E893}', // NEXT -> Next
+        '\u{F8AC}' => '\u{E892}', // PREV -> Previous
+        '\u{F08C}' => '\u{E708}', // NIGHT -> QuietHours
+        '\u{EEA0}' => '\u{E7F1}', // MEMORY -> SDCard
+        '\u{E9E9}' => '\u{E71C}', // SLIDERS -> Filter
+        '\u{F246}' => '\u{E8A9}', // ISLANDS -> ViewAll
+        '\u{EA18}' => '\u{E83D}', // SHIELD -> DefenderApp
+        '\u{E7B3}' => '\u{E890}', // SEE -> View
+        '\u{ED1A}' => '\u{E921}', // HIDE -> ChromeMinimize
+        '\u{F272}' => '\u{E81D}', // FOCUS -> Location (target)
+        '\u{E9D5}' => '\u{E762}', // TODO -> MultiSelect
+        '\u{F0E3}' => '\u{E77F}', // STASH -> Paste (clipboard)
+        '\u{EF3C}' => '\u{E790}', // PICKER -> Color
+        '\u{ED14}' => '\u{E8A9}', // QR -> ViewAll
+        other => other,
+    }
+}
+
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
         unsafe {
@@ -76,26 +121,26 @@ impl Shared {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-            let mut s = Self {
+            let family = default_family(&dwrite);
+            let old_icons = !has_family_in(&dwrite, ICONS);
+            Ok(Self {
                 dwrite,
-                old_icons: false,
+                old_icons,
                 tabular,
                 widths: Default::default(),
                 cut: Default::default(),
                 formats: Default::default(),
-                family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                family: RefCell::new(family),
                 locale: Default::default(),
                 zero: Cell::new('0'),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
-            };
-            s.old_icons = !s.has_family(ICONS);
-            Ok(s)
+            })
         }
     }
     /// Empty name: the system's own typeface.
     pub fn set_family(&self, name: &str) {
         let sys = name.is_empty() || !self.has_family(name);
-        *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
+        *self.family.borrow_mut() = if sys { default_family(&self.dwrite) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
     }
@@ -143,11 +188,7 @@ impl Shared {
         all
     }
     pub fn has_family(&self, name: &str) -> bool {
-        unsafe {
-            let mut c = None;
-            let (mut i, mut ok) = (0, BOOL(0));
-            self.dwrite.GetSystemFontCollection(&mut c, false).is_ok() && c.is_some_and(|c: IDWriteFontCollection| c.FindFamilyName(&HSTRING::from(name), &mut i, &mut ok).is_ok()) && ok.as_bool()
-        }
+        has_family_in(&self.dwrite, name)
     }
     fn format(&self, size: f32, weight: u16, align: Align, wrap: bool, icon: bool, rtl: bool) -> Result<IDWriteTextFormat> {
         let key = ((size * 100.0) as u32, weight, align, wrap, icon, rtl);
@@ -436,6 +477,13 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
         }
     }
+    pub(crate) fn stroke_gradient(&self, a: Rect, radius: f32, width: f32, stops: &[(f32, Color)]) {
+        let a = a.inset(width / 2.0, width / 2.0);
+        let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        if let Some(b) = self.gradient(stops, (a.x, a.y), (a.x, a.bottom())) {
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, width, None) }
+        }
+    }
     pub fn circle(&self, x: f32, y: f32, radius: f32, col: Color) {
         if let Some(b) = self.brush(col) {
             unsafe { self.dc.FillEllipse(&D2D1_ELLIPSE { point: v2(self.at_x(x), y), radiusX: radius, radiusY: radius }, &b) }
@@ -601,11 +649,8 @@ impl<'a> Painter<'a> {
             let Ok(f) = sh.format(size, 400, Align::Center, false, true, false) else { return };
             let mut buf = [0u16; 2];
             let mut grow = self.at(a).inset(-size, -size);
-            let glyph = match if self.mirrored { turned(glyph) } else { glyph } {
-                '\u{eea0}' if sh.old_icons => '\u{e7f1}',
-                '\u{ed1a}' if sh.old_icons => '\u{e7b3}',
-                g => g,
-            };
+            let glyph = if self.mirrored { turned(glyph) } else { glyph };
+            let glyph = if sh.old_icons { mdl2_fallback(glyph) } else { glyph };
             let text = glyph.encode_utf16(&mut buf);
             if sh.old_icons {
                 if let Ok(o) = sh.dwrite.CreateTextLayout(text, &f, grow.w, grow.h).and_then(|l| l.GetOverhangMetrics()) {
@@ -700,12 +745,56 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
         }
     }
+    /// Draw a 9-slice bitmap stretched to `(w, h)` keeping corners of size `inset` unstretched.
+    pub(crate) fn nine_slice(&self, b: &Bitmap, inset: f32, w: f32, h: f32) {
+        let Some(img) = self.upload(b) else { return };
+        let (bw, bh) = (b.w as f32, b.h as f32);
+        let ix = inset.min(bw / 2.0).min(w / 2.0);
+        let iy = inset.min(bh / 2.0).min(h / 2.0);
+        let sx = [0.0, ix, bw - ix, bw];
+        let sy = [0.0, iy, bh - iy, bh];
+        let dx = [0.0, ix, w - ix, w];
+        let dy = [0.0, iy, h - iy, h];
+        for row in 0..3 {
+            for col in 0..3 {
+                let (sw, sh) = (sx[col + 1] - sx[col], sy[row + 1] - sy[row]);
+                let (dw, dh) = (dx[col + 1] - dx[col], dy[row + 1] - dy[row]);
+                if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+                    continue;
+                }
+                let src = D2D_RECT_F { left: sx[col], top: sy[row], right: sx[col + 1], bottom: sy[row + 1] };
+                let dst = D2D_RECT_F { left: dx[col], top: dy[row], right: dx[col + 1], bottom: dy[row + 1] };
+                unsafe { self.dc.DrawBitmap(&img, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None) }
+            }
+        }
+    }
 }
 
 impl Drop for Painter<'_> {
     fn drop(&mut self) {
         while !self.clips.is_empty() {
             self.unclip();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mdl2_fallback;
+
+    #[test]
+    fn mdl2_fallback_maps_missing_fluent_glyphs() {
+        let missing = [
+            '\u{F384}', '\u{E917}', '\u{F3B1}', '\u{F5B0}', '\u{F8AE}', '\u{F8AD}', '\u{F8AC}', '\u{F08C}', '\u{EEA0}', '\u{E9E9}', '\u{F246}', '\u{EA18}', '\u{E7B3}', '\u{ED1A}', '\u{F272}',
+            '\u{E9D5}', '\u{F0E3}', '\u{EF3C}', '\u{ED14}',
+        ];
+        for g in missing {
+            let mapped = mdl2_fallback(g);
+            assert_ne!(mapped, g, "expected fallback for U+{:04X}", g as u32);
+            assert!(('\u{E000}'..='\u{F8FF}').contains(&mapped), "unexpected fallback U+{:04X}", mapped as u32);
+        }
+        for existing in ['\u{E713}', '\u{E950}', '\u{EDA2}'] {
+            assert_eq!(mdl2_fallback(existing), existing);
         }
     }
 }

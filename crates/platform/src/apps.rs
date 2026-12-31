@@ -388,7 +388,7 @@ pub fn icon(id: &str, px: i32, light: bool) -> Option<Pixels> {
             return Some(image::trim(p));
         }
         let f: IShellItemImageFactory = it.cast().ok()?;
-        let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
+        let b = f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).or_else(|_| f.GetImage(SIZE { cx: px, cy: px }, SIIGBF_RESIZETOFIT)).ok()?;
         let p = image::from_hbitmap(b);
         let _ = DeleteObject(b.into());
         p.map(image::trim)
@@ -426,6 +426,9 @@ fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
                 break;
             }
         }
+        if h.is_invalid() {
+            return None;
+        }
         let p = image::from_hicon(h);
         let _ = DestroyIcon(h);
         p
@@ -434,7 +437,9 @@ fn drawn(it: &IShellItem, px: i32) -> Option<Pixels> {
 fn in_file(path: impl Param<PCWSTR>, index: i32, px: i32) -> Option<Pixels> {
     unsafe {
         let mut h = HICON::default();
-        SHDefExtractIconW(path, index, 0, Some(&mut h), None, px as u32).ok().ok()?;
+        if SHDefExtractIconW(path, index, 0, Some(&mut h), None, px as u32) != S_OK || h.is_invalid() {
+            return None;
+        }
         let p = image::from_hicon(h);
         let _ = DestroyIcon(h);
         p

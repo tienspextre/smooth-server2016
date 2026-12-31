@@ -9,7 +9,7 @@ use crate::win;
 use smooth_compose::painter::Shared;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
-use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Thumbs};
+use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Target, Thumbs, Visual};
 use smooth_core::color::Color;
 use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop};
 use smooth_core::layout::Seat;
@@ -21,11 +21,7 @@ use smooth_platform::wins::Landing;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
-use windows::Win32::Foundation::RECT;
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::*;
-use windows_numerics::{Vector2, Vector3};
+use windows::Win32::Foundation::{E_FAIL, RECT};
 
 /// The three buttons of a window together, in pixels at 100 % scaling.
 const BUTTONS: f32 = 138.0;
@@ -125,17 +121,6 @@ pub fn in_the_middle(w: &What) -> bool {
 /// Room around the bar for its shadow, for magnified apps and for the light where the pointer calls it.
 const REACH: f32 = 40.0;
 
-/// Tie what is drawn to the edge of the window that stays where it is when the window gets larger or smaller.
-fn pin(desk: &ContainerVisual, edge: Edge, m: &Monitor) -> Result<()> {
-    let (x, y) = match edge {
-        Edge::Bottom => (0.0, 1.0),
-        Edge::Right => (1.0, 0.0),
-        Edge::Top | Edge::Left => (0.0, 0.0),
-    };
-    desk.SetRelativeOffsetAdjustment(Vector3 { X: x, Y: y, Z: 0.0 })?;
-    desk.SetOffset(Vector3 { X: -x * m.w as f32, Y: -y * m.h as f32, Z: 0.0 })
-}
-
 /// How much of the bar a screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -222,9 +207,9 @@ pub struct Overlay {
     pub input: isize,
     pub input_bounds: (i32, i32, i32, i32),
     gfx: Rc<Gfx>,
-    _target: DesktopWindowTarget,
-    /// A point of glass above the bar, see `feel`.
-    feeler: SpriteVisual,
+    _target: Target,
+    /// Keeps everything in monitor coordinates as `show` resizes.
+    desk: Visual,
     /// One piece of glass from side to side, under the islands.
     band: Option<Glass>,
     /// A window fills this screen, up to the bar.
@@ -232,8 +217,8 @@ pub struct Overlay {
     /// The thin line where a hidden bar is, and its colour.
     line: Option<(Frame, Color)>,
     /// The islands, and what opens above them.
-    bars: ContainerVisual,
-    panels: ContainerVisual,
+    bars: Visual,
+    panels: Visual,
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
@@ -256,9 +241,9 @@ pub struct Overlay {
     target: Option<[Frame; 2]>,
     leaving: Vec<(Surface, Option<Carrier>)>,
     /// Drag previews fading out after a drop, and when to remove them.
-    fading_drags: Vec<(ContainerVisual, Instant)>,
+    fading_drags: Vec<(Visual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
-    shot_flight: Option<ContainerVisual>,
+    shot_flight: Option<Visual>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
     region: Vec<(i32, i32, i32, i32, i32)>,
@@ -291,24 +276,16 @@ impl Overlay {
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize, covered: bool, game: bool) -> Result<Overlay> {
         let (scale, edge) = (m.scale * st.cfg.general.size / 100.0, st.cfg.bar.edge);
-        let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
-        let root = c.CreateContainerVisual()?;
-        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        target.SetRoot(&root)?;
+        let target = gfx.target(show)?;
         // Holds everything at its place on the screen, whatever the size of `show`.
-        let desk = c.CreateContainerVisual()?;
-        root.Children()?.InsertAtTop(&desk)?;
-        pin(&desk, edge, m)?;
-        let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+        let desk = gfx.visual()?;
+        target.root().insert_top(&desk)?;
+        let (bars, panels) = (gfx.visual()?, gfx.visual()?);
         let touch = Touch::new(gfx, edge.turn((620.0 * scale, 150.0 * scale)), Self::glow(st))?;
-        let feeler = c.CreateSpriteVisual()?;
-        feeler.SetSize(Vector2 { X: 1.0, Y: 1.0 })?;
-        desk.Children()?.InsertAtTop(&feeler)?;
-        desk.Children()?.InsertAtTop(&touch.visual)?;
-        desk.Children()?.InsertAtTop(&bars)?;
-        desk.Children()?.InsertAtTop(&panels)?;
+        desk.insert_top(&touch.visual)?;
+        desk.insert_top(&bars)?;
+        desk.insert_top(&panels)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -321,7 +298,7 @@ impl Overlay {
             input_bounds: (0, 0, 1, 1),
             gfx: gfx.clone(),
             _target: target,
-            feeler,
+            desk,
             band: None,
             line: None,
             filled: false,
@@ -425,9 +402,9 @@ impl Overlay {
                 let l = self.gfx.layer()?;
                 l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
                 l.stretch()?;
-                let brush = l.brush().cast()?;
+                let (surf, bw, bh) = l.surface().ok_or_else(|| Error::from(E_FAIL))?;
                 self.wall = Some(l);
-                Backdrop::Wallpaper(brush)
+                Backdrop::Wallpaper(surf, bw, bh)
             }
             None => Backdrop::Live,
         };
@@ -444,7 +421,7 @@ impl Overlay {
         }
         self.target = None;
         if let Some((l, _)) = self.line.take() {
-            self.bars.Children()?.Remove(&l.visual)?;
+            self.bars.remove(&l.visual)?;
         }
         done.and(self.touch.tint(Self::glow(st)))
     }
@@ -501,19 +478,9 @@ impl Overlay {
     pub fn on_band(&self, st: &State, x: f32, y: f32) -> bool {
         self.whole(st) && self.band_place(st, 0.0).contains(x * self.scale, y * self.scale)
     }
-    /// Live glass is blurred together with what lies around it, but only as far as there is glass in the same window. The
-    /// islands would get brighter or darker whenever something opens above them, so a point of it lies there at all times.
-    fn feel(&self, st: &State) -> Result<()> {
-        let live = matches!(self.style.backdrop, Backdrop::Live) && self.side == Side::Here;
-        if live {
-            let (all, off) = (self.whole_screen(), (layout::strip(st) + REACH - 2.0) * self.scale);
-            let r = self.edge.place(all, Seat { at: self.edge.turn(all).0 / 2.0, off, ..Default::default() });
-            self.feeler.SetOffset(Vector3 { X: r.x.round(), Y: r.y.round(), Z: 0.0 })?;
-            if let (Err(_), Ok(b)) = (self.feeler.Brush(), self.gfx.compositor.CreateHostBackdropBrush()) {
-                self.feeler.SetBrush(&b)?;
-            }
-        }
-        self.feeler.SetIsVisible(live)
+    /// Live host backdrop blur is unavailable on Windows Server 2016.
+    fn feel(&self, _st: &State) -> Result<()> {
+        Ok(())
     }
     /// One strip of glass with everything on it, or a piece for each island.
     fn unite(&mut self, st: &State, motion: Motion, held: Option<Island>) -> Result<()> {
@@ -522,7 +489,7 @@ impl Overlay {
             let b = Glass::new(&self.gfx, (self.m.w as f32, self.m.h as f32))?;
             b.style(&self.style, &st.pal)?;
             b.flat()?;
-            self.bars.Children()?.InsertAtBottom(&b.root)?;
+            self.bars.insert_bottom(&b.root)?;
             self.band = Some(b);
         }
         if let Some(b) = &self.band {
@@ -564,7 +531,7 @@ impl Overlay {
         let color = if st.alerts(self.m.id) { st.pal.warn } else { st.pal.accent.alpha(0.8) };
         if self.line.is_none() {
             let f = Frame::new(&self.gfx, (self.m.w as f32, self.m.h as f32), 0.0, color)?;
-            self.bars.Children()?.InsertAtBottom(&f.visual)?;
+            self.bars.insert_bottom(&f.visual)?;
             self.line = Some((f, color));
         }
         let Some((line, was)) = &mut self.line else { return Ok(()) };
@@ -660,8 +627,8 @@ impl Overlay {
                             s.glass.lift((0.0, 0.0), motion.feedback())?;
                             // Panels lie above the other islands.
                             if let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) {
-                                self.bars.Children()?.Remove(&c.visual)?;
-                                self.bars.Children()?.InsertAtTop(&c.visual)?;
+                                self.bars.remove(&c.visual)?;
+                                self.bars.insert_top(&c.visual)?;
                             }
                         }
                         if *i == Island::Apps {
@@ -678,7 +645,7 @@ impl Overlay {
                     let make = || -> Result<(Surface, Carrier)> {
                         let s = Surface::new(&cx, &self.style, size, &what, *r, grow)?;
                         let c = Carrier::new(&self.gfx, &s.glass)?;
-                        self.bars.Children()?.InsertAtTop(&c.visual)?;
+                        self.bars.insert_top(&c.visual)?;
                         Ok((s, c))
                     };
                     let enter = |s: &Surface, c: &Carrier| -> Result<()> {
@@ -771,13 +738,13 @@ impl Overlay {
                             let s = match self.leaving.iter().position(|(s, _)| s.what == p.what) {
                                 Some(i) => {
                                     let mut s = self.leaving.remove(i).0;
-                                    self.panels.Children()?.Remove(&s.glass.root)?;
+                                    self.panels.remove(&s.glass.root)?;
                                     s.update(&cx, &p.what, r, views::topic::ALL, motion.panel())?;
                                     s
                                 }
                                 None => Surface::new(&cx, &self.style, size, &p.what, r, anchor)?,
                             };
-                            self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                            self.panels.insert_top(&s.glass.root)?;
                             s.unfold(&cx, folder_icon)?;
                             Ok(s)
                         };
@@ -790,11 +757,10 @@ impl Overlay {
                     let make = || -> Result<Surface> {
                         let s = Surface::new(&cx, &self.style, size, &p.what, r, anchor)?;
                         // A notification must not cover what somebody has opened.
-                        let all = self.panels.Children()?;
                         if p.what == What::Note {
-                            all.InsertAtBottom(&s.glass.root)?
+                            self.panels.insert_bottom(&s.glass.root)?
                         } else {
-                            all.InsertAtTop(&s.glass.root)?
+                            self.panels.insert_top(&s.glass.root)?
                         }
                         Ok(s)
                     };
@@ -885,7 +851,7 @@ impl Overlay {
             (None, Some((what, r))) => {
                 // At once: it takes the place of what the pointer was on.
                 let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
-                self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                self.panels.insert_top(&s.glass.root)?;
                 let shown = s.glass.show();
                 self.cargo = Some(s);
                 shown?;
@@ -915,7 +881,7 @@ impl Overlay {
                     let accent = st.pal.accent;
                     let f = [Frame::new(&self.gfx, size, (2.0 * k).round(), accent)?, Frame::new(&self.gfx, size, 0.0, accent.alpha(0.12))?];
                     for f in &f {
-                        self.panels.Children()?.InsertAtBottom(&f.visual)?;
+                        self.panels.insert_bottom(&f.visual)?;
                     }
                     self.target = Some(f);
                 }
@@ -1344,7 +1310,7 @@ impl Overlay {
             let (w, h) = ((size.0 * k).round(), (size.1 * k).round());
             // By its lower part, so that the place it goes to can be seen.
             let v = Held::new(&self.gfx, b, (w, h), (w / 2.0, h * 0.86), k, motion.follow())?;
-            self.panels.Children()?.InsertAtTop(&v.root)?;
+            self.panels.insert_top(&v.root)?;
             self.held = Some(v);
             // Over windows that stay on top as well.
             self.raise();
@@ -1364,7 +1330,7 @@ impl Overlay {
     }
     pub fn end_flight(&mut self) -> bool {
         let Some(v) = self.shot_flight.take() else { return false };
-        let _ = self.panels.Children().and_then(|c| c.Remove(&v));
+        let _ = self.panels.remove(&v);
         true
     }
     /// The picture of a screenshot flies from the pointer into the pill. Says when it is there; `None`
@@ -1386,7 +1352,7 @@ impl Overlay {
         let on = |at: i32, size: f32, all: i32| (at as f32 - size / 2.0).clamp(12.0 * k, (all as f32 - size - 12.0 * k).max(12.0 * k));
         let from = rect(on(at.0 - self.m.x, w, self.m.w), on(at.1 - self.m.y, h, self.m.h), w, h);
         let v = smooth_compose::play::fly(&self.gfx, b, k, from, to, views::bar::SHOT_ROUND * k, f.fresh, time).ok()?;
-        self.panels.Children().and_then(|c| c.InsertAtTop(&v)).ok()?;
+        self.panels.insert_top(&v).ok()?;
         self.shot_flight = Some(v);
         Some(time)
     }
@@ -1406,6 +1372,7 @@ impl Overlay {
             self.reach = deep;
             let r = strip_rect(&self.m, self.edge, deep);
             win::place(self.show, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            self.desk.set_offset((self.m.x - r.left) as f32, (self.m.y - r.top) as f32);
         }
     }
     /// Cover no more of the screen than what is drawn needs. Whoever lets you pick a window, like the Snipping Tool,
@@ -1458,8 +1425,8 @@ impl Overlay {
                 // Tips come and go all the time, and are too small for it.
                 gone |= !matches!(s.what, What::Tip(_));
                 let _ = match c {
-                    Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
-                    None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
+                    Some(c) => self.bars.remove(&c.visual),
+                    None => self.panels.remove(&s.glass.root),
                 };
             }
             keep
@@ -1477,7 +1444,7 @@ impl Overlay {
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
-                let _ = panels.Children().and_then(|c| c.Remove(v));
+                let _ = panels.remove(v);
             }
             now < *t
         });

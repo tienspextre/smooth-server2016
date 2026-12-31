@@ -700,6 +700,9 @@ impl App {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
+        if let Some(t) = self.gfx.tick(now) {
+            next = Some(next.map_or(t, |n| n.min(t)));
+        }
         // Scrolling paints on its own, without a refresh.
         self.fetch();
         self.timers.iter().map(|t| t.1).chain(next).min()
@@ -3747,9 +3750,6 @@ fn taken(covered: &[isize], screen: isize) -> bool {
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    // Animations need it for as long as the thread runs.
-    let _queue =
-        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
     App::new(run)?.main_loop();

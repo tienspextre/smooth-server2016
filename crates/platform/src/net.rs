@@ -5,8 +5,9 @@ pub use smooth_core::bluetooth::Bluetooth;
 use smooth_core::bluetooth::{devices, kind, Level, Paired};
 use smooth_core::hush::{out, Hush};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Devices::Bluetooth::*;
@@ -16,6 +17,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::Networking::Connectivity::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WiFi::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET};
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -216,25 +218,82 @@ fn status(n: &mut Net) {
     n.bars = p.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4).min(4);
 }
 
+type FarProc = unsafe extern "system" fn() -> isize;
+type WlanOpenHandleFn = unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32;
+type WlanCloseHandleFn = unsafe extern "system" fn(HANDLE, *const c_void) -> u32;
+type WlanEnumInterfacesFn = unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32;
+type WlanFreeMemoryFn = unsafe extern "system" fn(*const c_void);
+type WlanGetAvailableNetworkListFn = unsafe extern "system" fn(HANDLE, *const GUID, u32, *const c_void, *mut *mut WLAN_AVAILABLE_NETWORK_LIST) -> u32;
+type WlanSetProfileFn = unsafe extern "system" fn(HANDLE, *const GUID, u32, PCWSTR, PCWSTR, BOOL, *const c_void, *mut u32) -> u32;
+type WlanConnectFn = unsafe extern "system" fn(HANDLE, *const GUID, *const WLAN_CONNECTION_PARAMETERS, *const c_void) -> u32;
+type WlanDeleteProfileFn = unsafe extern "system" fn(HANDLE, *const GUID, PCWSTR, *const c_void) -> u32;
+type WlanDisconnectFn = unsafe extern "system" fn(HANDLE, *const GUID, *const c_void) -> u32;
+type WlanRegisterNotificationFn = unsafe extern "system" fn(HANDLE, WLAN_NOTIFICATION_SOURCES, BOOL, WLAN_NOTIFICATION_CALLBACK, *const c_void, *const c_void, *mut u32) -> u32;
+type WlanScanFn = unsafe extern "system" fn(HANDLE, *const GUID, *const DOT11_SSID, *const WLAN_RAW_DATA, *const c_void) -> u32;
+
+struct WlanApi {
+    open_handle: WlanOpenHandleFn,
+    close_handle: WlanCloseHandleFn,
+    enum_interfaces: WlanEnumInterfacesFn,
+    free_memory: WlanFreeMemoryFn,
+    get_available_network_list: WlanGetAvailableNetworkListFn,
+    set_profile: WlanSetProfileFn,
+    connect: WlanConnectFn,
+    delete_profile: WlanDeleteProfileFn,
+    disconnect: WlanDisconnectFn,
+    register_notification: WlanRegisterNotificationFn,
+    scan: WlanScanFn,
+}
+
+impl WlanApi {
+    fn get() -> Option<&'static WlanApi> {
+        static API: OnceLock<Option<WlanApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let h = LoadLibraryExW(w!("wlanapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {
+                    std::mem::transmute::<FarProc, $ty>(GetProcAddress(h, s!($name))?)
+                };
+            }
+            Some(WlanApi {
+                open_handle: sym!("WlanOpenHandle", WlanOpenHandleFn),
+                close_handle: sym!("WlanCloseHandle", WlanCloseHandleFn),
+                enum_interfaces: sym!("WlanEnumInterfaces", WlanEnumInterfacesFn),
+                free_memory: sym!("WlanFreeMemory", WlanFreeMemoryFn),
+                get_available_network_list: sym!("WlanGetAvailableNetworkList", WlanGetAvailableNetworkListFn),
+                set_profile: sym!("WlanSetProfile", WlanSetProfileFn),
+                connect: sym!("WlanConnect", WlanConnectFn),
+                delete_profile: sym!("WlanDeleteProfile", WlanDeleteProfileFn),
+                disconnect: sym!("WlanDisconnect", WlanDisconnectFn),
+                register_notification: sym!("WlanRegisterNotification", WlanRegisterNotificationFn),
+                scan: sym!("WlanScan", WlanScanFn),
+            })
+        })
+        .as_ref()
+    }
+}
+
 struct Entry {
     wifi: Wifi,
     auth: DOT11_AUTH_ALGORITHM,
     cipher: DOT11_CIPHER_ALGORITHM,
 }
 struct Wlan {
+    api: &'static WlanApi,
     handle: HANDLE,
     interface: GUID,
 }
 impl Wlan {
     fn open() -> Option<Wlan> {
+        let api = WlanApi::get()?;
         unsafe {
             let (mut v, mut h) = (0, HANDLE::default());
-            if WlanOpenHandle(2, None, &mut v, &mut h) != 0 {
+            if (api.open_handle)(2, std::ptr::null(), &mut v, &mut h) != 0 {
                 return None;
             }
             let mut l = std::ptr::null_mut();
-            let mut w = Wlan { handle: h, interface: GUID::zeroed() };
-            if WlanEnumInterfaces(h, None, &mut l) != 0 || l.is_null() {
+            let mut w = Wlan { api, handle: h, interface: GUID::zeroed() };
+            if (api.enum_interfaces)(h, std::ptr::null(), &mut l) != 0 || l.is_null() {
                 return None;
             }
             let ifaces = std::slice::from_raw_parts((*l).InterfaceInfo.as_ptr(), (*l).dwNumberOfItems as usize);
@@ -244,7 +303,7 @@ impl Wlan {
                 .or_else(|| ifaces.iter().find(|i| i.isState != wlan_interface_state_not_ready))
                 .or_else(|| ifaces.first())
                 .map(|i| i.InterfaceGuid);
-            WlanFreeMemory(l as _);
+            (api.free_memory)(l as _);
             picked.map(|interface| {
                 w.interface = interface;
                 w
@@ -254,7 +313,7 @@ impl Wlan {
     fn entries(&self) -> std::result::Result<Vec<Entry>, u32> {
         unsafe {
             let mut l = std::ptr::null_mut();
-            let r = WlanGetAvailableNetworkList(self.handle, &self.interface, 0, None, &mut l);
+            let r = (self.api.get_available_network_list)(self.handle, &self.interface, 0, std::ptr::null(), &mut l);
             if r != 0 || l.is_null() {
                 return Err(r);
             }
@@ -291,7 +350,7 @@ impl Wlan {
                     None => out.push(Entry { wifi: w, auth: n.dot11DefaultAuthAlgorithm, cipher: n.dot11DefaultCipherAlgorithm }),
                 }
             }
-            WlanFreeMemory(l as _);
+            (self.api.free_memory)(l as _);
             Ok(out)
         }
     }
@@ -311,7 +370,8 @@ impl Wlan {
         let e = entries.iter().find(|e| e.wifi.ssid == ssid).or_else(|| seen.0.get(ssid).map(|(_, e)| e))?;
         let save = |xml: String, replace: bool| unsafe {
             let mut why = 0;
-            WlanSetProfile(self.handle, &self.interface, 0, &HSTRING::from(xml), None, replace, None, &mut why) == 0
+            let xml = HSTRING::from(xml);
+            (self.api.set_profile)(self.handle, &self.interface, 0, PCWSTR(xml.as_ptr()), PCWSTR::null(), BOOL(replace as i32), std::ptr::null(), &mut why) == 0
         };
         let (name, forget_on_fail) = match password {
             Some(p) => {
@@ -333,7 +393,7 @@ impl Wlan {
         };
         let name = HSTRING::from(name);
         let c = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(name.as_ptr()), dot11BssType: dot11_BSS_type_any, ..Default::default() };
-        if unsafe { WlanConnect(self.handle, &self.interface, &c, None) } != 0 {
+        if unsafe { (self.api.connect)(self.handle, &self.interface, &c, std::ptr::null()) } != 0 {
             if forget_on_fail {
                 self.forget(ssid);
             }
@@ -343,13 +403,16 @@ impl Wlan {
     }
     /// `true` when it is gone.
     fn forget(&self, profile: &str) -> bool {
-        unsafe { WlanDeleteProfile(self.handle, &self.interface, &HSTRING::from(profile), None) == 0 }
+        unsafe {
+            let profile = HSTRING::from(profile);
+            (self.api.delete_profile)(self.handle, &self.interface, PCWSTR(profile.as_ptr()), std::ptr::null()) == 0
+        }
     }
 }
 impl Drop for Wlan {
     fn drop(&mut self) {
         unsafe {
-            WlanCloseHandle(self.handle, None);
+            (self.api.close_handle)(self.handle, std::ptr::null());
         }
     }
 }
@@ -383,8 +446,8 @@ impl Scan {
         let w = &scan.wlan;
         unsafe {
             // If notifications are unavailable the deadline still gives us one fresh read.
-            WlanRegisterNotification(w.handle, WLAN_NOTIFICATION_SOURCE_ACM, false, Some(scanned), Some(Arc::as_ptr(&scan.notice).cast()), None, None);
-            (WlanScan(w.handle, &w.interface, None, None, None) == 0).then_some(scan)
+            (w.api.register_notification)(w.handle, WLAN_NOTIFICATION_SOURCE_ACM, BOOL(0), Some(scanned), Arc::as_ptr(&scan.notice).cast(), std::ptr::null(), std::ptr::null_mut());
+            ((w.api.scan)(w.handle, &w.interface, std::ptr::null(), std::ptr::null(), std::ptr::null()) == 0).then_some(scan)
         }
     }
     fn next(rx: &Receiver<Cmd>, until: Option<Instant>) -> Option<Cmd> {
@@ -655,7 +718,7 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                 }
                 Cmd::Disconnect => {
                     if let Some(w) = Wlan::open() {
-                        unsafe { WlanDisconnect(w.handle, &w.interface, None) };
+                        unsafe { (w.api.disconnect)(w.handle, &w.interface, std::ptr::null()) };
                     }
                     later(&own, 1000, Cmd::Scan);
                 }
@@ -667,7 +730,7 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                                 net.forgotten(&ssid);
                                 seen.forgotten(&ssid);
                                 if n.connected {
-                                    unsafe { WlanDisconnect(w.handle, &w.interface, None) };
+                                    unsafe { (w.api.disconnect)(w.handle, &w.interface, std::ptr::null()) };
                                 }
                             }
                         }
